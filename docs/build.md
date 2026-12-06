@@ -33,14 +33,14 @@ Bench 的 Python 运动工具在 NMT Start 前开启 600 ms 超时停机。台�
 
 工程保留 CubeMX **6.17.0 / STM32CubeG4 V1.6.3** 配置。2026-11-16 本机配置路径中的 6.17.0 不存在，实际安装可找到的版本为 6.16.1；**本轮未宣称已验证 CubeMX 重生成**，没有通过降低 `.ioc` 版本绕过检查。
 
-新硬件的 `.ioc` 与 `Core` 初始化代码已同步修改，并通过静态配置检查和实际编译、实机外设测试。`Core/Src/adc.c` 的双 ADC 初始化和 Bringup 的 GPIO 低电平分支当前为手动维护。重新生成前应安装匹配版本，在隔离副本运行生成并复核差异，尤其保留 Bringup 不输出的逻辑；不能直接覆盖后默认认为语义相同。
+当前七 rank 采样序列同时维护在 `.ioc` 与 `Core/Src/adc.c`。静态检查核对 `.ioc` 内的 ADC 分频、rank 顺序、输入通道和采样时间。`Core/Src/adc.c` 的双 ADC 初始化和 Bringup 的 GPIO 低电平分支当前为手动维护。重新生成前应安装匹配版本，在隔离副本运行生成并复核差异，尤其保留 Bringup 不输出的逻辑；不能直接覆盖后默认认为语义相同。
 
 ```powershell
 ./tools/cubemx.ps1 -Check -CubeMxHome '<实际安装的 6.17.0 或更新版本目录>'
 python tools/check_project.py
 ```
 
-配置约束：ADC1/ADC2 同步三 rank、CDR 32 位循环 DMA、SPI3 mode1/8bit/5MHz、TIM1 CCR4=3920、PWM A/B/C=CH1/2/3、TIM1 NVIC=1、ADC/SSI NVIC=2、CAN=PB8/9、nSLEEP=PB10。DMA1 通道 2/3 由 SSI 驱动自主管理。FreeRTOS 不通过 CubeMX middleware 生成，SysTick/SVC/PendSV 由静态内核拥有。
+ADC1/ADC2 的七个同步 rank 依次采样 A/B 三次、C/母线三次、NTC/母线一次，使用 CDR 32 位循环 DMA。其余配置包括 SPI3 mode1/8bit/5MHz、TIM1 CCR4=3920、PWM A/B/C=CH1/2/3、TIM1 NVIC=1、ADC/SSI NVIC=2、CAN=PB8/9、nSLEEP=PB10。DMA1 通道 2/3 由 SSI 驱动自主管理。FreeRTOS 不通过 CubeMX middleware 生成，SysTick/SVC/PendSV 由静态内核拥有。
 
 实际链接脚本为 `linker/STM32G431CB_FLASH.ld`，不是 CubeMX 根目录备用脚本。禁止动态分配，20 kHz 域代码在 Debug/Release 均使用 -O2，保留浮点有限性检查。
 

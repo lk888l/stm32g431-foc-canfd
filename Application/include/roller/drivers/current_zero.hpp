@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 
 namespace roller::drivers {
 enum class ZeroState : std::uint8_t { collecting, complete, failed };
@@ -25,25 +26,32 @@ class CurrentZero {
             return;
         }
         for (unsigned i = 0; i < 3; ++i) {
-            sum_[i] += raw[i];
-            minimum_[i] = std::min(minimum_[i], raw[i]);
-            maximum_[i] = std::max(maximum_[i], raw[i]);
+            phases_[i].add(raw[i]);
         }
         if (++count_ != window) {
             return;
         }
         reason_ = ZeroReason::none;
         span_ = 0;
+        unsigned stable_span = 0;
+        std::uint16_t lowest = 4095, highest = 0;
         for (unsigned i = 0; i < 3; ++i) {
-            means_[i] = static_cast<float>(sum_[i]) / static_cast<float>(window);
-            span_ = std::max(span_, static_cast<std::uint32_t>(maximum_[i] - minimum_[i]));
+            const auto& phase = phases_[i];
+            lowest = std::min(lowest, phase.low.front());
+            highest = std::max(highest, phase.high.front());
+            span_ = std::max(span_, static_cast<std::uint32_t>(phase.high.front() - phase.low.front()));
+            stable_span = std::max(stable_span, static_cast<unsigned>(phase.high.back() - phase.low.back()));
+            auto sum = phase.sum;
+            for (unsigned tail = 0; tail < trim; ++tail) {
+                sum -= phase.low[tail] + phase.high[tail];
+            }
+            means_[i] = static_cast<float>(sum) / static_cast<float>(window - 2 * trim);
         }
         // DRV8316C VREF is 2.8 V..AVDD (~3.3 V), so zero is about 1.4..1.65 V.
-        // Include reference/ADC tolerances, not voltages near the positive rail.
-        if (*std::min_element(means_.begin(), means_.end()) * vdda / 4095.0F < 1.25F ||
-            *std::max_element(means_.begin(), means_.end()) * vdda / 4095.0F > 1.85F) {
+        // Check even the discarded samples against the physical zero range.
+        if (lowest * vdda / 4095.0F < 1.25F || highest * vdda / 4095.0F > 1.85F) {
             reason_ = ZeroReason::range;
-        } else if (span_ > 32) {
+        } else if (stable_span > 32) {
             reason_ = ZeroReason::noise;
         } else if (*std::max_element(means_.begin(), means_.end()) -
                        *std::min_element(means_.begin(), means_.end()) >
@@ -87,17 +95,41 @@ class CurrentZero {
     }
 
   private:
+    // Keep the five extrema at either end. Four isolated conversions per tail
+    // may be noisy; the other 1016 must share a 32-count band in each phase.
+    static constexpr unsigned trim = 4;
+    struct PhaseWindow {
+        std::array<std::uint16_t, trim + 1> low{}, high{};
+        std::uint32_t sum{};
+        PhaseWindow() noexcept {
+            low.fill(4095);
+        }
+        static void keep(std::array<std::uint16_t, trim + 1>& tail, std::uint16_t value,
+                         auto before) noexcept {
+            if (!before(value, tail.back())) {
+                return;
+            }
+            unsigned i = trim;
+            while (i && before(value, tail[i - 1])) {
+                tail[i] = tail[i - 1];
+                --i;
+            }
+            tail[i] = value;
+        }
+        void add(std::uint16_t value) noexcept {
+            sum += value;
+            keep(low, value, std::less<>{});
+            keep(high, value, std::greater<>{});
+        }
+    };
     void clear_window() noexcept {
         count_ = 0;
-        sum_ = {};
-        minimum_.fill(4095);
-        maximum_ = {};
+        phases_ = {};
     }
     ZeroState state_{};
     ZeroReason reason_{};
     std::uint32_t elapsed_{}, count_{}, rejected_{}, span_{};
-    std::array<std::uint32_t, 3> sum_{};
-    std::array<std::uint16_t, 3> minimum_{4095, 4095, 4095}, maximum_{};
+    std::array<PhaseWindow, 3> phases_{};
     std::array<float, 3> means_{2048, 2048, 2048};
 };
 } // namespace roller::drivers

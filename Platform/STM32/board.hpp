@@ -3,6 +3,7 @@
 #include "roller/core/channels.hpp"
 #include "roller/core/module.hpp"
 #include "roller/core/storage.hpp"
+#include "roller/drivers/adc_frame.hpp"
 #include "roller/drivers/current_zero.hpp"
 #include "roller/drivers/mt6701.hpp"
 #include "ssi_dma.hpp"
@@ -25,6 +26,7 @@ class Board final : public Module {
     }
     Result start_sampling() noexcept;
     void stop_sampling() noexcept;
+    Result finish_zero_sampling() noexcept;
     drive::Sample sample() noexcept;
 #ifdef ROLLER_BENCH
     const auto& sampled_duty() const noexcept {
@@ -49,11 +51,11 @@ class Board final : public Module {
     Result on_stop() noexcept override;
     static void encoder_complete(std::uint32_t frame, bool ok) noexcept;
     bool housekeeping() noexcept;
-    drive::Sample current_sample() noexcept;
+    drive::Sample current_sample(const drivers::AdcFrame& frame,
+                                 const std::array<std::uint16_t, 3>& duty) noexcept;
     static Board* encoder_owner_;
     SsiDma encoder_;
-    alignas(4) std::array<std::uint32_t, 6> adc_dma_{};
-    std::array<std::uint16_t, 5> adc_frame_{};
+    alignas(4) std::array<std::uint32_t, 2 * drivers::AdcRanks{}.size()> adc_dma_{};
     drive::Sample prepared_sample_{};
     bool encoder_ok_{};
     float encoder_angle_{};
@@ -62,6 +64,8 @@ class Board final : public Module {
     Channels& channels_;
     SpscQueue<RollerCanFrame, 32> can_rx_;
     std::atomic<bool> sampling_{};
+    enum class AdcPhase { zero, switch_pending, running };
+    std::atomic<AdcPhase> adc_phase_{AdcPhase::running};
     std::atomic<std::uint32_t> rx_errors_{};
     float vdda_{3.3F}, temperature_{25};
     drivers::CurrentZero current_zero_{};

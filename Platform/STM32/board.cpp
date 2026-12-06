@@ -103,7 +103,14 @@ Result Board::on_start() noexcept {
     roller_hardware.no_motion = 1;
     roller_hardware.can_loopback = can_loopback_test() ? 1U : 2U;
 #else
-    // Wake only for current-zero acquisition; CH1-3 remain disconnected, all INH low.
+    // Hold INH actively low while the driver and its current amplifiers are awake.
+    GPIO_InitTypeDef pins{};
+    constexpr std::uint16_t inputs = PWM_A_Pin | PWM_B_Pin | PWM_C_Pin;
+    pins.Pin = inputs;
+    pins.Mode = GPIO_MODE_OUTPUT_PP;
+    HAL_GPIO_WritePin(GPIOA, inputs, GPIO_PIN_RESET);
+    HAL_GPIO_Init(GPIOA, &pins);
+    adc_phase_.store(AdcPhase::zero, std::memory_order_release);
     HAL_GPIO_WritePin(DRV_ENABLE_GPIO_Port, DRV_ENABLE_Pin, GPIO_PIN_SET);
     wake_cycles_ = DWT->CYCCNT;
 #endif
@@ -115,6 +122,30 @@ Result Board::on_stop() noexcept {
     return {};
 }
 Result Board::start_sampling() noexcept {
+#ifndef ROLLER_NO_MOTION
+    // SMPR is writable only while regular and injected conversions are idle.
+    // Flash saves can restart acquisition in either phase.
+    if (((ADC1->CR | ADC2->CR) & (ADC_CR_ADSTART | ADC_CR_JADSTART)) ||
+        (DMA1_Channel1->CCR & DMA_CCR_EN) || (TIM1->CR1 & TIM_CR1_CEN)) {
+        return std::unexpected(Error::hardware);
+    }
+    const auto phase = adc_phase_.load(std::memory_order_acquire);
+    const auto aperture =
+        phase == AdcPhase::zero ? LL_ADC_SAMPLINGTIME_92CYCLES_5 : LL_ADC_SAMPLINGTIME_24CYCLES_5;
+    LL_ADC_SetChannelSamplingTime(ADC1, LL_ADC_CHANNEL_1, aperture);
+    LL_ADC_SetChannelSamplingTime(ADC1, LL_ADC_CHANNEL_15, aperture);
+    LL_ADC_SetChannelSamplingTime(ADC1, LL_ADC_CHANNEL_12, aperture);
+    LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_2, aperture);
+    LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_5, aperture);
+    if (phase == AdcPhase::switch_pending) {
+        HAL_TIM_MspPostInit(&htim1);
+        adc_phase_.store(AdcPhase::running, std::memory_order_release);
+    } else if (phase == AdcPhase::zero && !(DRV_ENABLE_GPIO_Port->ODR & DRV_ENABLE_Pin)) {
+        HAL_GPIO_WritePin(DRV_ENABLE_GPIO_Port, DRV_ENABLE_Pin, GPIO_PIN_SET);
+        wake_cycles_ = DWT->CYCCNT;
+        driver_settled_ = false;
+    }
+#endif
 #ifdef ROLLER_BENCH
     bench::sampling_restart();
 #endif
@@ -134,7 +165,7 @@ Result Board::start_sampling() noexcept {
     __HAL_TIM_CLEAR_IT(&htim1, TIM_IT_UPDATE);
     HAL_NVIC_ClearPendingIRQ(TIM1_UP_TIM16_IRQn);
     if (HAL_ADC_Start(&hadc2) != HAL_OK ||
-        HAL_ADCEx_MultiModeStart_DMA(&hadc1, adc_dma_.data(), 6) != HAL_OK) {
+        HAL_ADCEx_MultiModeStart_DMA(&hadc1, adc_dma_.data(), adc_dma_.size()) != HAL_OK) {
         stop_sampling();
         return std::unexpected(Error::hardware);
     }
@@ -148,6 +179,15 @@ Result Board::start_sampling() noexcept {
     }
     channels_.sampling_epoch.fetch_add(1, std::memory_order_release);
     return {};
+}
+Result Board::finish_zero_sampling() noexcept {
+    if (adc_phase_.load(std::memory_order_acquire) != AdcPhase::switch_pending) {
+        return {};
+    }
+    // CAN task owns this transition and Flash saves. Both stop the producer
+    // before touching its DMA buffer or sampling registers.
+    stop_sampling();
+    return start_sampling();
 }
 void Board::stop_sampling() noexcept {
     gate_off();
@@ -209,31 +249,37 @@ void Board::encoder_trigger() noexcept {
     (void)encoder_.start(encoder_complete);
 }
 bool Board::begin_sample(unsigned half, void (*ready)()) noexcept {
-    const auto stable = [half](std::uint32_t n) { return half == 0 ? n > 0 && n <= 3 : n == 0 || n > 3; };
+    constexpr auto rank_count = drivers::AdcRanks{}.size();
+    const auto stable = [half](std::uint32_t n) {
+        return half == 0 ? n > 0 && n <= rank_count : n == 0 || n > rank_count;
+    };
     if (!stable(DMA1_Channel1->CNDTR)) {
         roller_hardware.missed_frames = roller_hardware.missed_frames + 1;
         return false; // Keep the previous output; never consume a torn frame.
     }
-    const volatile auto* source = adc_dma_.data() + half * 3;
+    const volatile auto* source = adc_dma_.data() + half * rank_count;
     __DMB();
-    const std::uint32_t ab = source[0], cv = source[1], nv = source[2];
+    const auto duty = active_duty_;
+    drivers::AdcRanks ranks;
+    for (unsigned i = 0; i < rank_count; ++i) {
+        ranks[i] = source[i];
+    }
     __DMB();
     if (!stable(DMA1_Channel1->CNDTR)) {
+        roller_hardware.missed_frames = roller_hardware.missed_frames + 1;
         return false;
     }
-    adc_frame_ = {static_cast<std::uint16_t>(ab), static_cast<std::uint16_t>(ab >> 16),
-                  static_cast<std::uint16_t>(cv), static_cast<std::uint16_t>(cv >> 16),
-                  static_cast<std::uint16_t>(nv)};
     (void)housekeeping();
-    prepared_sample_ = current_sample();
+    prepared_sample_ = current_sample(drivers::decode_adc_frame(ranks, duty), duty);
     ready();
     return true;
 }
 drive::Sample Board::sample() noexcept {
     return prepared_sample_;
 }
-drive::Sample Board::current_sample() noexcept {
-    const std::array<std::uint16_t, 3> raw{adc_frame_[0], adc_frame_[1], adc_frame_[2]};
+drive::Sample Board::current_sample(const drivers::AdcFrame& frame,
+                                    const std::array<std::uint16_t, 3>& duty) noexcept {
+    const auto& raw = frame.current;
     const bool awake = (DRV_ENABLE_GPIO_Port->ODR & DRV_ENABLE_Pin) != 0;
     if (!awake) {
         driver_settled_ = false;
@@ -242,9 +288,14 @@ drive::Sample Board::current_sample() noexcept {
     }
     const bool settled = awake && driver_settled_;
     const auto errors = (ADC1->ISR | ADC2->ISR) & (ADC_ISR_OVR | ADC_ISR_JQOVF);
-#ifndef ROLLER_NO_MOTION
-    current_zero_.update(raw, settled && !errors && (TIM1->CCER & 0x111U) == 0, vdda_);
-#endif
+    const auto phase = adc_phase_.load(std::memory_order_acquire);
+    if (phase == AdcPhase::zero) {
+        current_zero_.update(raw, settled && !errors && frame.current_mask == 7 && (TIM1->CCER & 0x111U) == 0,
+                             vdda_);
+        if (current_zero_.valid() || current_zero_.failed()) {
+            adc_phase_.store(AdcPhase::switch_pending, std::memory_order_release);
+        }
+    }
     const auto& offsets = current_zero_.means();
     const auto scale = vdda_ / (4095.0F * drivers::current_volts_per_amp);
     drive::Sample s{};
@@ -252,28 +303,19 @@ drive::Sample Board::current_sample() noexcept {
         s.current = {(raw[0] - offsets[0]) * scale, (raw[1] - offsets[1]) * scale,
                      (raw[2] - offsets[2]) * scale};
     }
-    s.bus_voltage = drivers::bus_voltage(adc_frame_[3], vdda_);
+    s.bus_voltage = drivers::bus_voltage(frame.bus, vdda_);
     s.angle = encoder_angle_;
     s.encoder_counts = encoder_counts_;
     s.encoder_ok = encoder_ok_;
     s.driver_ok = true; // nFAULT is not connected in the supplied v2 pin table.
     s.mcu_temperature = temperature_;
-    s.current_calibrated = current_zero_.valid();
+    s.current_calibrated = current_zero_.valid() && phase == AdcPhase::running;
     s.current_zero_failed = current_zero_.failed();
     s.power_ready = settled && (TIM1->CCER & 0x111U) == 0x111U;
-    const auto duty = active_duty_;
 #ifdef ROLLER_BENCH
     sampled_duty_ = duty;
 #endif
-    s.current_mask = 0;
-    // 2.2 us covers fastest-slew propagation max 1.05 us + CSA settling 1 us.
-    // Rank 1 holds at 25.11 us, rank 2 at 26.04 us. Test each phase's low interval.
-    for (unsigned i = 0; i < 3; ++i) {
-        if (settled && current_zero_.valid() && raw[i] > 20 && raw[i] < 4075 &&
-            drivers::current_window_valid(duty[i], i == 2 ? 1U : 0U)) {
-            s.current_mask = static_cast<std::uint8_t>(s.current_mask | (1U << i));
-        }
-    }
+    s.current_mask = settled && s.current_calibrated ? frame.current_mask : 0;
     if (errors) {
         roller_hardware.adc_errors = roller_hardware.adc_errors + 1;
         ADC1->ISR = ADC_ISR_OVR | ADC_ISR_JQOVF;
@@ -281,13 +323,13 @@ drive::Sample Board::current_sample() noexcept {
         s.current_mask = 0;
     }
     s.adc_ok = errors == 0;
-    s.current_angle_delay = 30.0e-6F;  // sensor <5 us + current sample at ~25 us.
+    s.current_angle_delay = 32.0e-6F;  // Sensor <5 us; central A/B and C holds at 26.04 and 28.81 us.
     s.voltage_angle_delay = 130.0e-6F; // queued PWM average at 125 us + sensor delay.
     s.applied_voltage_valid = true;
     if (awake && (TIM1->CCER & TIM_CCER_CC1E)) {
-        s.applied_voltage = control::clarke({duty[0] * s.bus_voltage / 4000.0F,
-                                             duty[1] * s.bus_voltage / 4000.0F,
-                                             duty[2] * s.bus_voltage / 4000.0F});
+        s.applied_voltage =
+            control::clarke({duty[0] * s.bus_voltage / 4000.0F, duty[1] * s.bus_voltage / 4000.0F,
+                             duty[2] * s.bus_voltage / 4000.0F});
     }
     roller_hardware.sequence = roller_hardware.sequence + 1;
     __DMB();
@@ -295,8 +337,8 @@ drive::Sample Board::current_sample() noexcept {
     roller_hardware.adc_a = raw[0];
     roller_hardware.adc_b = raw[1];
     roller_hardware.adc_c = raw[2];
-    roller_hardware.adc_bus = adc_frame_[3];
-    roller_hardware.adc_ntc = adc_frame_[4];
+    roller_hardware.adc_bus = frame.bus;
+    roller_hardware.adc_ntc = frame.ntc;
     roller_hardware.angle = s.angle;
     roller_hardware.bus = s.bus_voltage;
     roller_hardware.vdda = vdda_;
@@ -305,7 +347,7 @@ drive::Sample Board::current_sample() noexcept {
     roller_hardware.offset_a = offsets[0];
     roller_hardware.offset_b = offsets[1];
     roller_hardware.offset_c = offsets[2];
-    roller_hardware.offsets_valid = current_zero_.valid();
+    roller_hardware.offsets_valid = s.current_calibrated;
     roller_hardware.zero_state = static_cast<std::uint32_t>(current_zero_.state());
     roller_hardware.zero_reason = static_cast<std::uint32_t>(current_zero_.reason());
     roller_hardware.zero_span = current_zero_.span();
@@ -355,7 +397,7 @@ void Board::apply(drive::Output output) noexcept {
         gate_off();
         return;
     }
-    if (!current_zero_.valid()) {
+    if (!prepared_sample_.current_calibrated) {
         return; // Bounded startup acquisition. Explicit stop always takes precedence.
     }
     if (!output.enable || channels_.inhibit.load(std::memory_order_acquire)) {

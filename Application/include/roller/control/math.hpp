@@ -230,6 +230,7 @@ class AngleTracker {
         previous_ = angle;
         previous_code_ = angle_code(angle);
         velocity_ = 0;
+        window_velocity_ = 0;
         velocity_window_.reset();
         valid_ = true;
     }
@@ -257,7 +258,8 @@ class AngleTracker {
         // 1 ms differentiation window + 0.25 ms low-pass: approximately
         // 0.75 ms low-frequency delay, with less quantization noise than a
         // one-sample derivative. Missing frames retain their actual duration.
-        velocity_ += (velocity_window_.update(delta, dt) - velocity_) * (dt / (0.00025F + dt));
+        window_velocity_ = velocity_window_.update(delta, dt);
+        velocity_ += (window_velocity_ - velocity_) * (dt / (0.00025F + dt));
         if (std::abs(velocity_) < 1.0e-6F) {
             velocity_ = 0;
         }
@@ -273,6 +275,9 @@ class AngleTracker {
     }
     [[nodiscard]] float position_turns(float predicted_radians) const noexcept {
         return static_cast<float>(turns_) + (previous_ + predicted_radians) / tau;
+    }
+    [[nodiscard]] float window_velocity() const noexcept {
+        return window_velocity_;
     }
     [[nodiscard]] float velocity() const noexcept {
         return velocity_;
@@ -296,7 +301,7 @@ class AngleTracker {
         }
         return true;
     }
-    float previous_{}, velocity_{};
+    float previous_{}, velocity_{}, window_velocity_{};
     VelocityWindow velocity_window_{};
     std::int32_t turns_{};
     std::uint16_t previous_code_{};

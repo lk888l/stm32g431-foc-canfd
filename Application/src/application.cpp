@@ -161,6 +161,9 @@ extern "C" void roller_app_start() {
                 auto wake = xTaskGetTickCount();
                 auto previous = DWT->CYCCNT;
                 for (;;) {
+                    if (!board.finish_zero_sampling()) {
+                        roller_panic("ADC sampling transition");
+                    }
                     // Batch is bounded so a busy bus cannot monopolize this task.
                     RollerCanFrame frame{};
 #ifdef ROLLER_BENCH

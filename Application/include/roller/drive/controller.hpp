@@ -1,4 +1,5 @@
 #pragma once
+#include "roller/control/current_ekf.hpp"
 #include "roller/control/current_observer.hpp"
 #include "roller/control/math.hpp"
 #include "roller/drive/state_machine.hpp"
@@ -73,6 +74,7 @@ struct Command {
     bool operational{}, network_ok{true}, calibration_permitted{true};
     bool calibration_slow{};
     bool cogging_enabled{true};
+    bool current_ekf_enabled{true};
     // Revolutions and revolutions/second. Mode 1 uses the continuous encoder
     // position; mode -1 wraps absolute/relative requests to the nearest turn.
     float position{}, velocity{};
@@ -174,6 +176,9 @@ class Controller {
               control::motor_resistance * control::tau * control::current_bandwidth},
         velocity_pi_{0.03F, 3.0F};
     control::CurrentObserver observer_{};
+    control::CurrentEkf current_ekf_{};
+    control::AlphaBeta previous_voltage_{};
+    bool ekf_active_{};
     Output previous_output_{};
     std::uint32_t missed_angles_{}, calibration_segments_{}, offset_count_{};
     float last_angle_{}, offset_sine_{}, offset_cosine_{};
@@ -184,6 +189,7 @@ class Controller {
     std::uint32_t ticks_{}, command_age_{}, calibration_tick_{}, calibration_seen_{};
     std::uint16_t previous_cw_{}, following_ticks_{};
     float iq_target_{}, iq_feedback_{}, velocity_setpoint_{};
+    float mit_velocity_reference_{}, mit_damping_a_per_rev_s_{};
     control::PositionProfile profile_{};
     std::int64_t calibration_start_{}, calibration_segment_start_{};
     float calibration_d_sum_{}, calibration_q_sum_{}, calibration_phase_sum_{};

@@ -432,6 +432,17 @@ ODR_t Node::on_write(OD_stream_t* s, const void* b, OD_size_t n, OD_size_t* writ
                 *written = n;
                 return ODR_OK;
             }
+            if (request == 0x66666F65U || request == 0x206E6F65U) { // "eoff" / "eon "
+                if (CO_NMT_getInternalState(co_->NMT) != CO_NMT_PRE_OPERATIONAL ||
+                    (telemetry_.statusword & 0x6FU) != 0x40U || OD_RAM.x6040_00 != 0 ||
+                    (telemetry_.calibration >= drive::Calibration::align &&
+                     telemetry_.calibration <= drive::Calibration::settle)) {
+                    return ODR_DATA_DEV_STATE;
+                }
+                command_.current_ekf_enabled = request == 0x206E6F65U;
+                *written = n;
+                return ODR_OK;
+            }
             if (CO_NMT_getInternalState(co_->NMT) != CO_NMT_PRE_OPERATIONAL || telemetry_.samples < 1024 ||
                 telemetry_.fault != drive::Fault::none || (telemetry_.statusword & 0x6F) != 0x40 ||
                 OD_RAM.x6040_00 != 0 ||

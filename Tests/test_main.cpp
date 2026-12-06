@@ -6,7 +6,9 @@
 #include "roller/core/spsc_queue.hpp"
 #include "roller/drive/controller.hpp"
 #include "roller/drive/state_machine.hpp"
+#include "roller/drivers/adc_frame.hpp"
 #include "roller/drivers/current_window.hpp"
+#include "roller/drivers/current_zero.hpp"
 #include "roller/drivers/mt6701.hpp"
 #include "roller/drivers/rollercan_sensing.hpp"
 #include <bit>
@@ -229,6 +231,9 @@ struct ControlFixture {
     drive::Command command;
     explicit ControlFixture(drive::Mode mode, float initial = 0, std::int8_t direction = 1)
         : config{0, 0.05F, 0.25F, 7, direction, 1}, controller{config} {
+        // This fixture drives the encoder independently and never applies the
+        // controller's requested voltage to a plant. Report the actual zero V.
+        sample.applied_voltage_valid = true;
         sample.angle = wrap(initial * static_cast<float>(direction) * tau);
         command.mode = mode;
         command.operational = true;
@@ -625,13 +630,14 @@ static void journal_tests() {
     CHECK(crc32(check) == 0xCBF43926);
     CHECK(crc32(std::span{check}.subspan(4), crc32(std::span{check}.first(4))) == crc32(check));
 }
-static void current_loop_tests() {
+static void current_loop_tests(bool current_ekf_enabled) {
     using namespace drive;
     MotorConfig config;
     config.calibrated = 1;
     Controller controller{config};
     Sample sample{{}, 12, 0, 25, true, true, true, true};
     Command command{};
+    command.current_ekf_enabled = current_ekf_enabled;
     command.operational = true;
     command.mode = Mode::torque;
     for (auto cw : {6, 7, 15}) {
@@ -925,11 +931,17 @@ static void protocol_boundary_tests() {
         CHECK(!f.process().cogging_enabled);
         CHECK(f.sdo(0x2100, 1, 0x23, 0x206E6F63).data[0] == 0x60);
         CHECK(f.process().cogging_enabled);
+        CHECK(f.process().current_ekf_enabled);
+        CHECK(f.sdo(0x2100, 1, 0x23, 0x66666F65).data[0] == 0x60);
+        CHECK(!f.process().current_ekf_enabled);
+        CHECK(f.sdo(0x2100, 1, 0x23, 0x206E6F65).data[0] == 0x60);
+        CHECK(f.process().current_ekf_enabled);
         CHECK(f.sdo(0x2100, 1, 0x23, 0x696C6163).data[0] == 0x60);
         CHECK(f.process().calibration_request == 2);
         CHECK(!f.process().calibration_slow);
         f.telemetry.calibration = drive::Calibration::align;
         CHECK(f.sdo(0x2100, 1, 0x23, 0x696C6163).data[0] == 0x80);
+        CHECK(f.sdo(0x2100, 1, 0x23, 0x206E6F65).data[0] == 0x80);
     }
     {
         ProtocolFixture f;
@@ -1195,6 +1207,131 @@ static void saved_settings_tests() {
     CHECK(OD_RAM.x60ff_00 == 0);
     CHECK(OD_RAM.x6040_00 == 0);
 }
+static void adc_frame_tests() {
+    const auto pack = [](unsigned adc1, unsigned adc2) { return adc1 | (adc2 << 16); };
+    drivers::AdcRanks ranks{pack(2042, 2047), pack(4095, 100), pack(2044, 2049), pack(2039, 2701),
+                            pack(2043, 2702), pack(0, 4095),   pack(2800, 2700)};
+    auto frame = drivers::decode_adc_frame(ranks, {0, 0, 0});
+    CHECK(frame.current_mask == 7 && frame.current[0] == 2044 && frame.current[1] == 2047);
+    CHECK(frame.current[2] == 2039 && frame.bus == 2702 && frame.ntc == 2800);
+    // Late turn-on: first A aperture invalid. The final two agree; first
+    // C apertures agree, the last is outside its low-side interval.
+    ranks[0] = pack(4095, 2048);
+    ranks[1] = pack(2043, 2048);
+    frame = drivers::decode_adc_frame(ranks, {3600, 0, 3300});
+    CHECK(frame.current_mask == 7 && frame.current[0] == 2044 && frame.current[2] == 2041);
+    ranks[1] = pack(2500, 2048);
+    frame = drivers::decode_adc_frame(ranks, {3600, 0, 3400});
+    CHECK(frame.current_mask == 2); // A pair disagrees, only one C aperture remains.
+    CHECK(drivers::phase_reading(1000, 4095, 4095, 0, 0).valid == false);
+    CHECK(drivers::phase_reading(0, 2000, 4095, 0, 0).valid == false);
+    CHECK(drivers::phase_reading(4095, 4095, 2048, 0, 3600).valid == false);
+    // A sustained step within the ADC range reaches the current checks in
+    // this very cycle; no history or slew limit hides it.
+    const auto step = drivers::phase_reading(3200, 3201, 3200, 0, 0);
+    CHECK(step.valid && step.counts == 3200);
+    ranks[0] = pack(0, 2048);
+    ranks[1] = pack(2048, 2048);
+    ranks[2] = pack(4095, 2048);
+    frame = drivers::decode_adc_frame(ranks, {0, 0, 0});
+    CHECK(frame.current[0] == 2048 && frame.current_mask == 6);
+    drivers::CurrentZero zero;
+    for (unsigned i = 0; i < drivers::CurrentZero::timeout; ++i) {
+        zero.update(frame.current, frame.current_mask == 7);
+    }
+    CHECK(zero.failed() && zero.reason() == drivers::ZeroReason::unavailable);
+}
+
+static void current_ekf_tests() {
+    CurrentEkf filter;
+    AlphaBeta plant{};
+    constexpr float dt = drive::Controller::dt;
+    constexpr float resistance = 1.20F * motor_resistance;
+    const float decay = std::exp(-resistance * dt / motor_inductance);
+    std::uint32_t seed = 123;
+    const auto noise = [&seed]() {
+        seed = 1664525U * seed + 1013904223U;
+        return (static_cast<float>(seed >> 8) / 16777216.0F - 0.5F) * 0.06928F;
+    }; // Uniform, 20 mA standard deviation.
+    float raw_error = 0, filtered_error = 0, dropout_peak = 0;
+    for (unsigned tick = 0; tick < 24000; ++tick) {
+        const float t = static_cast<float>(tick) * dt;
+        const AlphaBeta voltage{1.8F * std::sin(700 * t), 1.6F * std::cos(500 * t)};
+        const AlphaBeta emf{0.10F, -0.15F};
+        plant.alpha = decay * plant.alpha + (1 - decay) * (voltage.alpha - emf.alpha) / resistance;
+        plant.beta = decay * plant.beta + (1 - decay) * (voltage.beta - emf.beta) / resistance;
+        Abc measured{plant.alpha + noise(), -0.5F * plant.alpha + 0.5F * sqrt3 * plant.beta + noise(),
+                     -0.5F * plant.alpha - 0.5F * sqrt3 * plant.beta + noise()};
+        // Train with all shunts, then exercise every validity mask and a
+        // continuous 10 ms outage. Poison invalid shunts to detect leakage.
+        const auto mask = static_cast<std::uint8_t>(tick < 12000 ? 7U : tick < 12200 ? 0U : tick % 8U);
+        const auto raw = clarke(measured);
+        const float invalid = std::numeric_limits<float>::quiet_NaN();
+        if (!(mask & 1U)) {
+            measured.a = invalid;
+        }
+        if (!(mask & 2U)) {
+            measured.b = invalid;
+        }
+        if (!(mask & 4U)) {
+            measured.c = invalid;
+        }
+        const auto result = filter.update(measured, mask, voltage, emf, dt);
+        const auto ab = clarke(result);
+        CHECK(std::abs(result.a + result.b + result.c) < 1e-6F);
+        const float err = std::hypot(ab.alpha - plant.alpha, ab.beta - plant.beta);
+        CHECK(err < 0.08F);
+        if (tick >= 2000 && tick < 12000) {
+            raw_error += std::pow(raw.alpha - plant.alpha, 2) + std::pow(raw.beta - plant.beta, 2);
+            filtered_error += err * err;
+        }
+        if (tick >= 12000 && tick < 12200) {
+            dropout_peak = std::max(dropout_peak, err);
+        }
+    }
+    CHECK(filtered_error < 0.55F * raw_error); // Mean-square error on all-valid feedback.
+    CHECK(dropout_peak < 0.03F);               // RL prediction with a 20% winding resistance shift.
+}
+
+static void current_ekf_voltage_bias_tests() {
+    constexpr float dt = drive::Controller::dt;
+    const float decay = std::exp(-motor_resistance * dt / motor_inductance);
+    // Same zero net modeled voltage at each speed. A small unmodeled
+    // current step should get more ADC weight as back-EMF uncertainty rises.
+    for (float rev_s : {0.0F, -2.0F, 2.0F, 40.0F}) {
+        CurrentEkf filter;
+        const AlphaBeta emf{0, rev_s * tau * motor_back_emf};
+        for (unsigned tick = 0; tick < 200; ++tick) {
+            (void)filter.update({}, 7, emf, emf, dt);
+        }
+        const auto measured_step = filter.update({0.1F, -0.05F, -0.05F}, 7, emf, emf, dt);
+        CHECK(measured_step.a > (rev_s == 0 ? 0.05F : 0.085F));
+        CHECK(measured_step.a <= (rev_s == 0 ? 0.07F : 0.1F));
+    }
+    // Test constant inverter-voltage error at standstill, then a rotor-
+    // synchronous voltage error at +/-2 mechanical rev/s with 11 pole pairs.
+    for (float rev_s : {0.0F, -2.0F, 2.0F}) {
+        CurrentEkf filter;
+        AlphaBeta plant{};
+        for (unsigned tick = 0; tick < 8000; ++tick) {
+            const float theta = tau * rev_s * 11 * static_cast<float>(tick) * dt;
+            const auto rotor = software_sincos(theta);
+            const auto command = inverse_park({0.15F, 0.05F}, rotor.sine, rotor.cosine);
+            const auto error = inverse_park({0.12F, -0.18F}, rotor.sine, rotor.cosine);
+            plant.alpha = decay * plant.alpha + (1 - decay) * (command.alpha + error.alpha) / motor_resistance;
+            plant.beta = decay * plant.beta + (1 - decay) * (command.beta + error.beta) / motor_resistance;
+            const Abc phase{plant.alpha, -0.5F * plant.alpha + 0.5F * sqrt3 * plant.beta,
+                            -0.5F * plant.alpha - 0.5F * sqrt3 * plant.beta};
+            // After settling, alternate measurement bursts with 1 ms blackouts.
+            const auto mask = static_cast<std::uint8_t>(tick < 4000 || tick % 80 < 60 ? 7 : 0);
+            const auto estimate = clarke(filter.update(phase, mask, command, {}, dt, rotor));
+            if (tick > 2000) {
+                CHECK(std::hypot(estimate.alpha - plant.alpha, estimate.beta - plant.beta) < 0.0025F);
+            }
+        }
+    }
+}
+
 static void v2_regressions() {
     CHECK(drivers::current_window_valid(3567, 0));
     CHECK(!drivers::current_window_valid(3568, 0));
@@ -1341,6 +1478,9 @@ static void v2_regressions() {
     }
 }
 int main() {
+    current_ekf_tests();
+    current_ekf_voltage_bias_tests();
+    adc_frame_tests();
     v2_regressions();
     math_tests();
     state_tests();
@@ -1350,7 +1490,8 @@ int main() {
     controller_tests();
     protocol_tests();
     journal_tests();
-    current_loop_tests();
+    current_loop_tests(false);
+    current_loop_tests(true);
     commissioning_tests();
     protocol_boundary_tests();
     saved_settings_tests();

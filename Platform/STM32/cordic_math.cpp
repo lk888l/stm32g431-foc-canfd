@@ -21,7 +21,9 @@ control::SinCos cordic_sincos(float angle) noexcept {
     CORDIC->WDATA = 0x7FFFFFFFU;
     const auto begin = DWT->CYCCNT;
     while (!(CORDIC->CSR & CORDIC_CSR_RRDY)) {
-        if (DWT->CYCCNT - begin > 160) {
+        // TIM1 can preempt this loop after the first status read. Count a timeout
+        // only if the result is still unavailable when the deadline is checked.
+        if (DWT->CYCCNT - begin > 160 && !(CORDIC->CSR & CORDIC_CSR_RRDY)) {
             ++roller_cordic_errors;
             initialized = false;
             return control::software_sincos(angle); // Preserve control using libm if accelerator fails.

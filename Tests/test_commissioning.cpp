@@ -119,8 +119,12 @@ static void velocity_estimator_tests() {
             CHECK(tracker.update(angle, 0.00005F));
         }
         CHECK(std::abs(tracker.velocity()) < 1e-6F);
+        CHECK(tracker.window_velocity() == 0);
+        CHECK(tracker.update(angle + 0.001F, 0.00005F));
+        CHECK(tracker.window_velocity() > 0);
         tracker.resynchronize(1);
         CHECK(tracker.velocity() == 0);
+        CHECK(tracker.window_velocity() == 0);
         for (unsigned i = 0; i < 100; ++i) {
             CHECK(tracker.update(1, 0.00005F));
             CHECK(tracker.velocity() == 0);
@@ -138,6 +142,19 @@ static void zero_tests() {
     CHECK(good.valid());
     CHECK(good.span() == 2);
     CHECK(good.means()[0] > 2048 && good.means()[0] < 2050);
+    CurrentZero isolated, recurrent, rail;
+    for (unsigned n = 0; n < CurrentZero::window * 3; ++n) {
+        const auto i = n % CurrentZero::window;
+        isolated.update({static_cast<std::uint16_t>(i < 4 ? 1910 : 2044),
+                         static_cast<std::uint16_t>(i >= 1020 ? 2160 : 2045), 2047},
+                        true);
+        recurrent.update({static_cast<std::uint16_t>(i < 5 ? 2190 : 2044), 2045, 2047}, true);
+        rail.update({2044, 2045, static_cast<std::uint16_t>(i == 512 ? 4095 : 2047)}, true);
+    }
+    CHECK(isolated.valid() && isolated.span() == 134);
+    CHECK(isolated.means()[0] == 2044 && isolated.means()[1] == 2045);
+    CHECK(recurrent.failed() && recurrent.reason() == ZeroReason::noise);
+    CHECK(rail.failed() && rail.reason() == ZeroReason::range);
     // The actual board's observed stable high readings are not valid zeros.
     CurrentZero floating;
     for (unsigned n = 0; n < CurrentZero::window * 3; ++n) {
@@ -246,6 +263,43 @@ static void calibration_fault_tests() {
     controller.command(command);
     const auto stopped = controller.step(sample);
     CHECK(!stopped.enable && stopped.stop);
+}
+
+static void mit_damping_tests() {
+    using namespace drive;
+    MotorConfig config;
+    config.calibrated = 1;
+    Controller controller{config};
+    Sample sample{{}, 13, 0, 25, true, true, true, true};
+    Command command;
+    command.mode = Mode::mit;
+    command.operational = true;
+    command.cogging_enabled = false;
+    command.mit_kd = 0.08F;
+    for (auto word : {6, 7, 15}) {
+        command.controlword = static_cast<std::uint16_t>(word);
+        controller.command(command);
+        for (int i = 0; i < 20; ++i) {
+            (void)controller.step(sample);
+        }
+    }
+    // One count per PWM tick, with a missing fifth sample. Feedback holds
+    // through the gap and then spans the complete 1 ms window on recovery.
+    float filtered = 0;
+    float window_velocity = 0;
+    for (int i = 1; i <= 10; ++i) {
+        sample.angle = static_cast<float>(i) * control::tau / control::encoder_cpr;
+        sample.encoder_ok = i != 5;
+        if (sample.encoder_ok) {
+            const float elapsed = Controller::dt * (i == 6 ? 2.0F : 1.0F);
+            window_velocity = static_cast<float>(i) / (control::encoder_cpr * 0.001F);
+            filtered += (window_velocity - filtered) * elapsed / (0.00025F + elapsed);
+        }
+        CHECK(controller.step(sample).enable);
+        const auto& t = controller.telemetry();
+        CHECK(std::abs(t.velocity - filtered) < 0.00001F);
+        CHECK(std::abs(t.iq_target + command.mit_kd * window_velocity / config.torque_constant) < 0.00001F);
+    }
 }
 
 static void wake_tests() {
@@ -384,6 +438,7 @@ int main() {
     velocity_estimator_tests();
     zero_tests();
     calibration_fault_tests();
+    mit_damping_tests();
     wake_tests();
     phase_mapping_tests();
     cogging_tests();

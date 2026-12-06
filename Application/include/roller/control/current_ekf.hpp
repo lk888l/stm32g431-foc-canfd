@@ -1,0 +1,95 @@
+#pragma once
+#include "roller/control/current_observer.hpp"
+
+namespace roller::control {
+// State [i_alpha, i_beta, R]. The product R*i in the RL model makes the
+// prediction nonlinear. The slowly varying resistance is shared by both axes.
+class CurrentEkf {
+  public:
+    Abc update(Abc measured, std::uint8_t mask, AlphaBeta voltage, AlphaBeta emf, float dt,
+               SinCos rotor = {}) noexcept {
+        // Trapezoidal RL discretization with constant net voltage over dt.
+        const float gain = dt / (motor_inductance + 0.5F * dt * resistance_);
+        const float decay = 1.0F - gain * resistance_;
+        const auto correction = inverse_park(voltage_error_, rotor.sine, rotor.cosine);
+        const float next_a = decay * alpha_ + gain * (voltage.alpha - emf.alpha + correction.alpha);
+        const float next_b = decay * beta_ + gain * (voltage.beta - emf.beta + correction.beta);
+        // Jacobian wrt R, including the resistance dependence of gain.
+        const float ar = -0.5F * gain * (alpha_ + next_a);
+        const float br = -0.5F * gain * (beta_ + next_b);
+        alpha_ = next_a;
+        beta_ = next_b;
+        // Symmetric upper triangle of F * P * F' + Q. Q accounts for
+        // inverter voltage/deadtime error and slow winding temperature change.
+        const float far = decay * p_ar_ + ar * p_rr_;
+        const float fbr = decay * p_br_ + br * p_rr_;
+        // Back-EMF amplitude, angle and PWM timing errors matter more at
+        // speed. Convert a 30% vector-voltage uncertainty to A^2 via the
+        // same RL gain. Keep the standstill noise floor at 15 mA per axis.
+        const float emf_gain = 0.30F * gain;
+        const float current_q = 0.015F * 0.015F +
+                                emf_gain * emf_gain * (emf.alpha * emf.alpha + emf.beta * emf.beta);
+        p_aa_ = decay * (decay * p_aa_ + ar * p_ar_) + ar * far + current_q;
+        p_ab_ = decay * (decay * p_ab_ + ar * p_br_) + br * far;
+        p_bb_ = decay * (decay * p_bb_ + br * p_br_) + br * fbr + current_q;
+        p_ar_ = far;
+        p_br_ = fbr;
+        p_rr_ += dt * 0.000025F; // ohm^2/s
+
+        // Independent phase measurements, in ampere after offset and gain
+        // correction. Invalid PWM windows contribute no measurement.
+        constexpr float phase_variance = 0.020F * 0.020F;
+        if (mask == 7U) {
+            // Clarke gives two orthogonal measurements with variance 2R/3.
+            // This also rejects common-mode error and saves one scalar update.
+            const auto i = clarke(measured);
+            // Persistent innovations indicate error in the applied-voltage /
+            // back-EMF model. Integrate in the rotor frame so a synchronous
+            // disturbance tracks through phase rotation and missing windows.
+            // At 20 kHz this gain trims DC error on a several-ms timescale.
+            const auto residual = park({i.alpha - next_a, i.beta - next_b}, rotor.sine, rotor.cosine);
+            constexpr float trim_gain = 0.12F; // V/A per complete frame
+            voltage_error_.d = std::clamp(voltage_error_.d + trim_gain * residual.d, -0.8F, 0.8F);
+            voltage_error_.q = std::clamp(voltage_error_.q + trim_gain * residual.q, -0.8F, 0.8F);
+            correct(i.alpha, 1.0F, 0.0F, (2.0F / 3) * phase_variance);
+            correct(i.beta, 0.0F, 1.0F, (2.0F / 3) * phase_variance);
+        } else {
+            if (mask & 1U) {
+                correct(measured.a, 1, 0, phase_variance);
+            }
+            if (mask & 2U) {
+                correct(measured.b, -0.5F, 0.5F * sqrt3, phase_variance);
+            }
+            if (mask & 4U) {
+                correct(measured.c, -0.5F, -0.5F * sqrt3, phase_variance);
+            }
+        }
+        // Limit parameter drift when the rotor is idle and R is unobservable.
+        resistance_ = std::clamp(resistance_, 0.8F * motor_resistance, 1.5F * motor_resistance);
+        return {alpha_, -0.5F * alpha_ + 0.5F * sqrt3 * beta_, -0.5F * alpha_ - 0.5F * sqrt3 * beta_};
+    }
+
+  private:
+    void correct(float measured, float ha, float hb, float variance) noexcept {
+        // Scalar innovation with H=[ha,hb,0]. Keep only six covariance entries.
+        const float a = p_aa_ * ha + p_ab_ * hb;
+        const float b = p_ab_ * ha + p_bb_ * hb;
+        const float r = p_ar_ * ha + p_br_ * hb;
+        const float inv_s = 1.0F / (variance + ha * a + hb * b);
+        const float ka = a * inv_s, kb = b * inv_s, kr = r * inv_s;
+        const float residual = measured - (ha * alpha_ + hb * beta_);
+        alpha_ += ka * residual;
+        beta_ += kb * residual;
+        resistance_ += kr * residual;
+        p_aa_ -= ka * a;
+        p_ab_ -= ka * b;
+        p_bb_ -= kb * b;
+        p_ar_ -= ka * r;
+        p_br_ -= kb * r;
+        p_rr_ -= kr * r;
+    }
+    float alpha_{}, beta_{}, resistance_{motor_resistance};
+    Dq voltage_error_{}; // Bounded model correction in volts, updated on all-valid feedback.
+    float p_aa_{0.04F}, p_ab_{}, p_bb_{0.04F}, p_ar_{}, p_br_{}, p_rr_{0.04F};
+};
+} // namespace roller::control

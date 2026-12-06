@@ -34,7 +34,7 @@ static void configure(ADC_HandleTypeDef *adc, ADC_TypeDef *instance)
   adc->Init.DataAlign = ADC_DATAALIGN_RIGHT;
   adc->Init.ScanConvMode = ADC_SCAN_ENABLE;
   adc->Init.EOCSelection = ADC_EOC_SEQ_CONV;
-  adc->Init.NbrOfConversion = 3;
+  adc->Init.NbrOfConversion = 7;
   adc->Init.ExternalTrigConv = instance == ADC1 ? ADC_EXTERNALTRIG_T1_TRGO : ADC_SOFTWARE_START;
   adc->Init.ExternalTrigConvEdge = instance == ADC1 ? ADC_EXTERNALTRIGCONVEDGE_RISING : ADC_EXTERNALTRIGCONVEDGE_NONE;
   adc->Init.DMAContinuousRequests = ENABLE;
@@ -60,8 +60,12 @@ void MX_ADC1_Init(void)
   mode.TwoSamplingDelay = ADC_TWOSAMPLINGDELAY_1CYCLE;
   if (HAL_ADCEx_MultiModeConfigChannel(&hadc1, &mode) != HAL_OK) Error_Handler();
   channel(&hadc1, ADC_CHANNEL_1, ADC_REGULAR_RANK_1);
-  channel(&hadc1, ADC_CHANNEL_15, ADC_REGULAR_RANK_2);
-  channel(&hadc1, ADC_CHANNEL_12, ADC_REGULAR_RANK_3);
+  channel(&hadc1, ADC_CHANNEL_1, ADC_REGULAR_RANK_2);
+  channel(&hadc1, ADC_CHANNEL_1, ADC_REGULAR_RANK_3);
+  channel(&hadc1, ADC_CHANNEL_15, ADC_REGULAR_RANK_4);
+  channel(&hadc1, ADC_CHANNEL_15, ADC_REGULAR_RANK_5);
+  channel(&hadc1, ADC_CHANNEL_15, ADC_REGULAR_RANK_6);
+  channel(&hadc1, ADC_CHANNEL_12, ADC_REGULAR_RANK_7);
   ADC_InjectionConfTypeDef slow = {0};
   slow.InjectedChannel = ADC_CHANNEL_TEMPSENSOR_ADC1;
   slow.InjectedRank = ADC_INJECTED_RANK_1;
@@ -80,8 +84,12 @@ void MX_ADC2_Init(void)
 {
   configure(&hadc2, ADC2);
   channel(&hadc2, ADC_CHANNEL_2, ADC_REGULAR_RANK_1);
-  channel(&hadc2, ADC_CHANNEL_5, ADC_REGULAR_RANK_2);
-  channel(&hadc2, ADC_CHANNEL_5, ADC_REGULAR_RANK_3);
+  channel(&hadc2, ADC_CHANNEL_2, ADC_REGULAR_RANK_2);
+  channel(&hadc2, ADC_CHANNEL_2, ADC_REGULAR_RANK_3);
+  channel(&hadc2, ADC_CHANNEL_5, ADC_REGULAR_RANK_4);
+  channel(&hadc2, ADC_CHANNEL_5, ADC_REGULAR_RANK_5);
+  channel(&hadc2, ADC_CHANNEL_5, ADC_REGULAR_RANK_6);
+  channel(&hadc2, ADC_CHANNEL_5, ADC_REGULAR_RANK_7);
 }
 void HAL_ADC_MspInit(ADC_HandleTypeDef *adcHandle)
 {

@@ -48,13 +48,21 @@ def main():
         "PB8.Signal": "FDCAN1_RX", "PB9.Signal": "FDCAN1_TX", "PC6.GPIO_Label": "STATUS_LED",
         "SPI3.DataSize": "SPI_DATASIZE_8BIT", "SPI3.CLKPhase": "SPI_PHASE_2EDGE",
         "SPI3.CLKPolarity": "SPI_POLARITY_LOW",
-        "ADC1.NbrOfConversion": "3", "ADC2.NbrOfConversion": "3",
         "ADC1.Mode": "ADC_DUALMODE_REGSIMULT", "ADC1.DMAAccessMode": "ADC_DMAACCESSMODE_12_10_BITS",
         "Dma.ADC1.0.PeriphDataAlignment": "DMA_PDATAALIGN_WORD",
         "Dma.ADC1.0.MemDataAlignment": "DMA_MDATAALIGN_WORD",
         "Dma.ADC1.0.Mode": "DMA_CIRCULAR",
         "FDCAN1.FrameFormat": "FDCAN_FRAME_FD_BRS",
     }
+    # DMA packs simultaneous current A/B, then C/bus, then thermistor/bus.
+    for adc, channels in (("ADC1", (1, 1, 1, 15, 15, 15, 12)), ("ADC2", (2, 2, 2, 5, 5, 5, 5))):
+        expected[f"{adc}.NbrOfConversion"] = str(len(channels))
+        expected[f"{adc}.ClockPrescaler"] = "ADC_CLOCK_SYNC_PCLK_DIV4"
+        for i, channel in enumerate(channels):
+            suffix = rf"-{i}\#ChannelRegularConversion"
+            expected[f"{adc}.Rank{suffix}"] = str(i + 1)
+            expected[f"{adc}.Channel{suffix}"] = f"ADC_CHANNEL_{channel}"
+            expected[f"{adc}.SamplingTime{suffix}"] = "ADC_SAMPLETIME_24CYCLES_5"
     for key, value in expected.items():
         require(ioc.get(key) == value, f"{key}: expected {value}, got {ioc.get(key)}")
     for file, token in [

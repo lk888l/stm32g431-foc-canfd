@@ -15,7 +15,10 @@ control::SinCos cordic_sincos(float angle) noexcept {
     if (!initialized || !std::isfinite(angle)) {
         return control::software_sincos(angle);
     }
-    angle = control::wrap_signed(angle);
+    // All controller angles are already reduced to [0, 2pi].
+    if (angle >= control::pi) {
+        angle -= control::tau;
+    }
     const auto q31 = static_cast<std::int32_t>(angle * (2147483648.0F / control::pi));
     CORDIC->WDATA = std::bit_cast<std::uint32_t>(q31);
     CORDIC->WDATA = 0x7FFFFFFFU;

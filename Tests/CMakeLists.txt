@@ -17,3 +17,8 @@ add_executable(roller_commissioning_tests test_commissioning.cpp)
 target_link_libraries(roller_commissioning_tests PRIVATE roller_domain)
 target_compile_options(roller_commissioning_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME roller_commissioning COMMAND roller_commissioning_tests)
+
+add_executable(roller_observer_tests test_observers.cpp)
+target_link_libraries(roller_observer_tests PRIVATE roller_domain)
+target_compile_options(roller_observer_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME roller_observers COMMAND roller_observer_tests)

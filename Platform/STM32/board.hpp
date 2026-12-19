@@ -27,13 +27,18 @@ class Board final : public Module {
     Result start_sampling() noexcept;
     void stop_sampling() noexcept;
     Result finish_zero_sampling() noexcept;
-    drive::Sample sample() noexcept;
+    const drive::Sample& sample() const noexcept {
+        return prepared_sample_;
+    }
 #ifdef ROLLER_BENCH
     const auto& sampled_duty() const noexcept {
         return sampled_duty_;
     }
+    const auto& sampled_ranks() const noexcept {
+        return sampled_ranks_;
+    }
 #endif
-    bool begin_sample(unsigned half, void (*ready)()) noexcept;
+    bool begin_sample(unsigned half) noexcept;
     void encoder_trigger() noexcept;
     void apply(drive::Output output) noexcept;
     static void gate_off() noexcept;
@@ -50,29 +55,38 @@ class Board final : public Module {
     Result on_start() noexcept override;
     Result on_stop() noexcept override;
     static void encoder_complete(std::uint32_t frame, bool ok) noexcept;
-    bool housekeeping() noexcept;
-    drive::Sample current_sample(const drivers::AdcFrame& frame,
-                                 const std::array<std::uint16_t, 3>& duty) noexcept;
+    void preload_duty() noexcept;
+    void housekeeping() noexcept;
+    void current_sample(const drivers::AdcFrame& frame, const std::array<std::uint16_t, 3>& duty) noexcept;
     static Board* encoder_owner_;
     SsiDma encoder_;
     alignas(4) std::array<std::uint32_t, 2 * drivers::AdcRanks{}.size()> adc_dma_{};
     drive::Sample prepared_sample_{};
     bool encoder_ok_{};
-    float encoder_angle_{};
     std::uint16_t encoder_counts_{};
     bool housekeeping_pending_{};
     Channels& channels_;
+    // The SWD transport has its own mailbox. No physical CAN RX traffic
+    // competes with the capture buffer in a Bench image.
+#ifdef ROLLER_BENCH
+    SpscQueue<RollerCanFrame, 2> can_rx_;
+#else
     SpscQueue<RollerCanFrame, 32> can_rx_;
+#endif
     std::atomic<bool> sampling_{};
     enum class AdcPhase { zero, switch_pending, running };
     std::atomic<AdcPhase> adc_phase_{AdcPhase::running};
     std::atomic<std::uint32_t> rx_errors_{};
     float vdda_{3.3F}, temperature_{25};
     drivers::CurrentZero current_zero_{};
+    drivers::WakeZero wake_zero_{};
     bool duty_pending_{}, enable_pending_{}, driver_settled_{}, request_pending_{};
+    volatile std::uint32_t pwm_period_{};
+    std::uint32_t sampled_period_{};
     std::array<std::uint16_t, 3> active_duty_{}, pending_duty_{}, requested_duty_{};
 #ifdef ROLLER_BENCH
     std::array<std::uint16_t, 3> sampled_duty_{};
+    drivers::AdcRanks sampled_ranks_{};
 #endif
     std::uint32_t housekeeping_ticks_{}, housekeeping_started_{}, wake_cycles_{};
     std::uint16_t bus_off_ticks_{};

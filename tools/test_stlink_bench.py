@@ -52,6 +52,29 @@ class SimulatedBench(stlink_bench.Bench):
 
 
 class BenchCommandsTest(unittest.TestCase):
+    def test_startup_trace_is_signed_and_rotated_before_use(self):
+        bench = SimulatedBench()
+        bench.symbols = dict(roller_zero_frames=4, roller_trace_request=8, roller_trace_data=12)
+        bench.snapshot = lambda: dict(zero_state=2, driver_awake=0, pwm_channels=0)
+        buffer = struct.pack("<3b", -128, 0, 127) + bytes([1, 2, 3]) * 1023
+        words = struct.unpack("<768I", buffer)
+        request = 0
+
+        def read(address, count):
+            if address in (4, 8):
+                return [1025 if address == 4 else request]
+            i = (address-12)//4
+            return words[i:i+count]
+
+        bench.frozen_words = read
+        r = bench.zero_capture()
+        self.assertEqual(len(r["delta"]), 1024)
+        self.assertEqual(r["delta"][0], (1, 2, 3))
+        self.assertEqual(r["delta"][-1], (-128, 0, 127))
+        request = 1
+        with self.assertRaisesRegex(RuntimeError, "replaced"):
+            bench.zero_capture()
+
     def test_single_turn_shortest_path_and_half_turn_tie(self):
         self.assertAlmostEqual(stlink_bench.position_distance(3.9, 0.1, True), 0.2)
         self.assertAlmostEqual(stlink_bench.position_distance(3.1, 0.9, True), -0.2)
@@ -252,6 +275,7 @@ class BenchCommandsTest(unittest.TestCase):
 
     def test_trace_is_frozen_complete_and_consecutive(self):
         bench = stlink_bench.Bench.__new__(stlink_bench.Bench)
+        bench._version = 5
         bench.symbols = dict(roller_trace_request=1, roller_trace_ack=2,
                              roller_trace_count=3, roller_trace_data=4)
         path_seen = []
@@ -289,6 +313,29 @@ class BenchCommandsTest(unittest.TestCase):
         with patch.object(bench, "read", side_effect=read), patch.object(bench, "write"):
             state = bench.snapshot()
         self.assertEqual((state["voltage_a"], state["voltage_b"], state["voltage_c"]), (2, -1, -1))
+
+    def test_v6_sample_formats_and_frozen_lut(self):
+        bench = stlink_bench.Bench.__new__(stlink_bench.Bench)
+        bench._version = 6
+        frames = b"".join(struct.pack("<I5fI", i*20, 0.2, 1, 0, 0, 0, i*16) for i in range(96))
+        adc = struct.pack("<7f2H", -0.5, 0.25, 0.25, 0.1, 0, 0.5, 0.6, 7, 1234) * 96
+        ranks = struct.pack("<16H", *range(14), 7, 345) * 96
+        encoder = struct.pack("<HHh", 1234, 1200, -45) * 512
+        table = [0]*64
+        table[0], table[63] = 123, -123
+        valid = struct.pack("<64hI", *table, 1)
+        with patch.object(bench, "arm_capture", return_value=1), \
+             patch.object(bench, "capture_ticks", return_value=(0xFFFFFFF0, 0)), \
+             patch.object(bench, "snapshot", return_value=dict(driver_awake=0, calibration=4, pole_pairs=11)), \
+             patch.object(bench, "frozen_capture", side_effect=[frames, adc, ranks, encoder, valid, bytes(132)]):
+            self.assertEqual(bench.capture()[1]["encoder"], 16)
+            row = bench.current_capture(decimate=True)[1]
+            self.assertEqual((row["samples"], row["mask"], row["encoder"]), (4, 7, 1234))
+            self.assertEqual(bench.rank_capture()[0]["c"], (6, 8, 10))
+            self.assertAlmostEqual(bench.encoder_capture()[0]["iq_target"], -0.045)
+            self.assertEqual(bench.encoder_table(), table)
+            with self.assertRaisesRegex(RuntimeError, "invalid encoder"):
+                bench.encoder_table()
 
 
 if __name__ == "__main__":

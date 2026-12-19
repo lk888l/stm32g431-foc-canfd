@@ -49,6 +49,8 @@ class HardwareProbe(Bench):
         result = dict(zip(fields, values))
         result["gpio_b_odr"] = self.read(0x48000414, 1)[0]
         result["timer_ccer"] = self.read(0x40012C20, 1)[0]
+        result["timer_arr"] = self.read(0x40012C2C, 1)[0]
+        result["timer_ccr4"] = self.read(0x40012C40, 1)[0]
         result["gpio_a_mode"] = self.read(0x48000000, 1)[0]
         result["gpio_a_odr"] = self.read(0x48000014, 1)[0]
         result["elapsed"] = time.monotonic()

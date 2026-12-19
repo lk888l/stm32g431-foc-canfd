@@ -21,8 +21,8 @@ bool write_pwm(std::array<std::uint16_t, 3> abc) noexcept {
     }
     const auto mask = __get_PRIMASK();
     __disable_irq();
-    // Called at underflow after the previous preload has latched. The new
-    // triple has a full PWM period before its latch, independent of ADC WCET.
+    // TIM1 underflow or the ADC handler just after that underflow. Both
+    // callers use the same remaining-time guard and atomic triple write.
     const auto count = TIM1->CNT;
     if (!drivers::pwm_update_window(count, (TIM1->CR1 & TIM_CR1_DIR) != 0, (TIM1->SR & TIM_SR_UIF) != 0)) {
         ++roller_pwm_deferred;

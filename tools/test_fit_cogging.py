@@ -48,6 +48,20 @@ class CoggingFitTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "complete revolution"):
             fit(rows)
 
+    def test_corrects_rotor_frame_but_indexes_torque_by_raw_code(self):
+        rows = self.scan()
+        table = np.rint(64 * 31 * np.sin(np.arange(64) * math.tau * 2 / 64))
+        rows[-1]["encoder_table_q6"] = table.tolist()
+        for r in rows[:-1]:
+            error = np.interp(r["position"]*64, np.arange(64), table, period=64)
+            r["calibration_angle"] += error * math.tau * 11 / (64 * 16384)
+        result, _ = fit(rows)
+        expected = 0.06 * np.sin(2 * np.pi * 22 * np.arange(1024) / 1024)
+        self.assertLess(np.max(np.abs(result - expected)), 0.001)
+        rows[-1]["encoder_table_q6"][0] = 16000
+        with self.assertRaisesRegex(ValueError, "Invalid encoder table"):
+            fit(rows)
+
 
 if __name__ == "__main__":
     unittest.main()

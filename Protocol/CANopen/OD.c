@@ -578,6 +578,7 @@ RollerOD OD_RAM = {
     .x60ff_00 = 0.0F
 };
 void OD_reset_defaults(void) { OD_RAM = defaults; }
+void OD_copy_defaults(RollerOD* destination) { *destination = defaults; }
 void OD_restore_parameters(const RollerOD* saved) {
     OD_RAM.x1005_00 = saved->x1005_00;
     OD_RAM.x1006_00 = saved->x1006_00;

@@ -32,12 +32,20 @@ template <class T, std::uint32_t Capacity> class SpscQueue {
         return true;
     }
     [[nodiscard]] bool latest(T& value) noexcept {
-        bool found = false;
-        // Bound ISR work even if the producer runs concurrently on a host CPU.
-        for (std::uint32_t i = 0; i < Capacity && pop(value); ++i) {
-            found = true;
+        return consume_latest([&](const T& newest) { value = newest; });
+    }
+    // Snapshot the published head once. The producer cannot reuse any of
+    // these slots until the callback returns and the consumer releases tail.
+    // The callback must not retain the reference or re-enter this queue.
+    template <class Consumer> bool consume_latest(Consumer consume) noexcept {
+        const auto head = head_.load(std::memory_order_acquire);
+        if (head == tail_.load(std::memory_order_relaxed)) {
+            return false;
         }
-        return found;
+        const T& newest = values_[(head - 1U) & (Capacity - 1)];
+        consume(newest);
+        tail_.store(head, std::memory_order_release);
+        return true;
     }
 
   private:

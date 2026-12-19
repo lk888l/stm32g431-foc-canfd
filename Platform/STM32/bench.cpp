@@ -15,7 +15,7 @@ struct Response {
     std::uint32_t cob_id{}, length{}, low{}, high{};
 };
 struct Snapshot {
-    const std::uint32_t magic = 0x524C4142, version = 5;
+    const std::uint32_t magic = 0x524C4142, version = 6;
     volatile std::uint32_t sequence{};
     std::uint32_t samples{}, status{}, fault{}, calibration{}, pole_pairs{};
     std::int32_t direction{};
@@ -37,10 +37,28 @@ static_assert(sizeof(Inbox) == 24 && sizeof(Response) == 20 && sizeof(Snapshot) 
 struct TraceSample {
     std::uint32_t samples;
     float position, velocity, iq, id, iq_target;
+    std::uint32_t raw;
 };
 struct MotionSample {
     std::uint16_t angle_flags;
     std::int16_t velocity_512;
+};
+struct CurrentSample {
+    float ia, ib, ic;
+    float angle, id, iq, target;
+    std::uint16_t mask, encoder;
+};
+struct EncoderSample {
+    std::uint16_t raw, corrected;
+    std::int16_t target_ma;
+};
+struct RankSample {
+    drivers::AdcRanks ranks;
+    std::uint16_t mask, encoder;
+};
+struct TableSample {
+    std::array<std::int16_t, control::EncoderTable::size> correction;
+    std::uint32_t enabled;
 };
 struct Peak {
     std::uint32_t frames, samples;
@@ -48,11 +66,18 @@ struct Peak {
     std::uint16_t duty[3], reserved;
 };
 union TraceBuffer {
+    std::int8_t zero[1024][3];
     TraceSample feedback[96];
     MotionSample motion[768];
     Peak peaks[8]; // Indexed by the ADC validity mask of the sampled PWM period.
+    CurrentSample currents[96];
+    EncoderSample encoder[512];
+    RankSample adc[96];
+    TableSample table;
 };
-static_assert(sizeof(TraceSample) == 24 && sizeof(MotionSample) == 4 && sizeof(Peak) == 56);
+static_assert(sizeof(TraceSample) == 28 && sizeof(MotionSample) == 4 && sizeof(Peak) == 56);
+static_assert(sizeof(CurrentSample) == 32 && sizeof(EncoderSample) == 6 && sizeof(TraceBuffer) == 3072);
+static_assert(sizeof(TableSample) == 132);
 } // namespace roller::bench
 extern "C" {
 extern float roller_cordic_max_error;
@@ -65,16 +90,36 @@ volatile std::uint32_t roller_trace_request{}, roller_trace_ack{}, roller_trace_
 volatile std::uint32_t roller_trace_kind{}, roller_trace_first{}, roller_trace_last{};
 std::int64_t roller_trace_origin{};
 roller::bench::TraceBuffer roller_trace_data;
+volatile std::uint32_t roller_zero_frames{};
 }
 namespace roller::bench {
+// Reuse the existing trace buffer until a host requests its first trace.
+// This diagnostic does not feed back into the zero qualification.
+void record_zero(unsigned index, const std::array<std::uint16_t, 3>& raw) noexcept {
+    if (roller_trace_request) {
+        return;
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        roller_trace_data.zero[index % 1024][i] =
+            static_cast<std::int8_t>(std::clamp(raw[i] - 2048, -128, 127));
+    }
+    roller_zero_frames = index + 1;
+}
 void trace(const drive::Controller& controller, const drive::Command& command, const drive::Sample& s,
-           const std::array<std::uint16_t, 3>& duty) noexcept {
+           const std::array<std::uint16_t, 3>& duty, const drivers::AdcRanks& ranks) noexcept {
     static std::uint32_t generation{}, kind{};
     const auto requested = roller_trace_request;
     if (requested == roller_trace_ack) {
         return;
     }
+    const auto& t = controller.telemetry();
     if (requested != generation) {
+        // The 1 kHz motion tick and telemetry copy are on phases 0/1.
+        // Start a new full-rate capture on a lighter phase. This only
+        // affects arming latency, never the spacing of recorded data.
+        if (t.samples % 20U < 2U && roller_trace_kind != 7U) {
+            return;
+        }
         generation = requested;
         kind = roller_trace_kind;
         roller_trace_count = 0;
@@ -86,12 +131,14 @@ void trace(const drive::Controller& controller, const drive::Command& command, c
             }
         }
     }
-    const auto& t = controller.telemetry();
-    if (kind != 2 && t.samples % 20U != 0) {
+    if (kind != 2 && kind != 3 && kind != 6 && kind != 7 && t.samples % 20U != 5U) {
         return;
     }
     const auto index = roller_trace_count;
     if (index == 0) {
+        if (kind == 7 && !roller_hardware.driver_awake) {
+            return;
+        }
         roller_trace_first = t.samples;
         roller_trace_origin = controller.position_counts();
     }
@@ -122,9 +169,36 @@ void trace(const drive::Controller& controller, const drive::Command& command, c
             p.bus = s.bus_voltage;
             std::copy(duty.begin(), duty.end(), p.duty);
         }
+    } else if (kind == 3 || kind == 4) {
+        // Same PWM interval before/after estimation. Kind 3 is full rate,
+        // kind 4 spans a longer stretch for spatial harmonics at speed.
+        length = 96;
+        roller_trace_data.currents[index] = {s.current.a,
+                                             s.current.b,
+                                             s.current.c,
+                                             t.current_electrical_angle,
+                                             t.id,
+                                             t.iq,
+                                             t.iq_target,
+                                             static_cast<std::uint16_t>(s.adc_ok ? s.current_mask : 0),
+                                             s.encoder_counts};
+    } else if (kind == 8) {
+        length = 1;
+        const auto& table = controller.encoder_table();
+        roller_trace_data.table = {table.correction_q6, table.enabled};
+    } else if (kind == 6 || kind == 7) {
+        length = 96;
+        roller_trace_data.adc[index] = {ranks, static_cast<std::uint16_t>(s.adc_ok ? s.current_mask : 0),
+                                        s.encoder_counts};
+    } else if (kind == 5) {
+        length = 512;
+        roller_trace_data.encoder[index] = {s.encoder_counts,
+                                            static_cast<std::uint16_t>(controller.position_counts() & 0x3FFF),
+                                            static_cast<std::int16_t>(t.iq_target * 1000.0F)};
     } else {
         length = 96;
-        roller_trace_data.feedback[index] = {t.samples, t.position, t.velocity, t.iq, t.id, t.iq_target};
+        const auto raw = (t.warnings & drive::encoder_prediction) ? 16384U : s.encoder_counts;
+        roller_trace_data.feedback[index] = {t.samples, t.position, t.velocity, t.iq, t.id, t.iq_target, raw};
     }
     roller_trace_count = index + 1;
     if (index + 1 == length) {
@@ -271,8 +345,9 @@ void record(std::uint32_t begin, std::uint32_t sampled, std::uint32_t controlled
     const auto previous = profile.last_start.load(std::memory_order_relaxed);
     profile.last_start.store(begin, std::memory_order_relaxed);
     // Exclude timer startup transients; all later intervals remain visible.
-    const auto count = profile.samples.fetch_add(1, std::memory_order_relaxed);
+    const auto count = profile.samples.load(std::memory_order_relaxed);
     if (count < 100) {
+        profile.samples.store(count + 1, std::memory_order_relaxed);
         return;
     }
     maximum(profile.sample_max, sampled - begin);

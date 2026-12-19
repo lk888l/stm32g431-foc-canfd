@@ -1,5 +1,6 @@
 #pragma once
 #include "roller/control/math.hpp"
+#include <array>
 #include <cstdint>
 #include <optional>
 
@@ -7,12 +8,21 @@ namespace roller::drivers {
 // MT6701 v1.9, section 7.8.2: 14 angle + 4 status + 6 CRC bits, MSB first.
 // CRC-6: x^6+x+1, init 0, no reflection, no final XOR.
 constexpr std::uint8_t mt6701_crc(std::uint32_t payload) noexcept {
-    std::uint8_t crc = 0;
-    for (int bit = 17; bit >= 0; --bit) {
-        const auto feedback = ((payload >> bit) ^ (crc >> 5)) & 1U;
-        crc = static_cast<std::uint8_t>(((crc << 1) ^ (feedback ? 0x03U : 0U)) & 0x3FU);
-    }
-    return crc;
+    // Three groups of six bits. Keep the high-priority SSI handler bounded.
+    static constexpr auto table = [] {
+        std::array<std::uint8_t, 64> values{};
+        for (unsigned i = 0; i < values.size(); ++i) {
+            unsigned crc = i;
+            for (int bit = 0; bit < 6; ++bit) {
+                crc = (crc << 1) ^ ((crc & 0x20U) ? 0x03U : 0U);
+            }
+            values[i] = static_cast<std::uint8_t>(crc & 0x3FU);
+        }
+        return values;
+    }();
+    const auto high = table[(payload >> 12) & 63U];
+    const auto middle = table[high ^ ((payload >> 6) & 63U)];
+    return table[middle ^ (payload & 63U)];
 }
 struct EncoderReading {
     float angle{};

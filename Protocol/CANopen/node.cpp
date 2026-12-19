@@ -23,17 +23,28 @@ float unpack(std::uint32_t x, std::uint32_t max, float low, float high) {
 } // namespace
 drive::MotorConfig Node::load_settings() noexcept {
     OD_reset_defaults();
-    SavedSettings settings{};
-    if (store_.read(std::as_writable_bytes(std::span{&settings, 1})) &&
-        (settings.version == 2 || settings.version == 3) && drive::Controller::valid_config(settings.motor) &&
-        settings.dictionary.x2001_01 >= 1 && settings.dictionary.x2001_01 <= 127 &&
+    telemetry_.config = {};
+    encoder_table_ = {};
+    SavedSettingsV4 record{};
+    auto& settings = record.base;
+    const bool v4 = store_.read(std::as_writable_bytes(std::span{&record, 1}));
+    const bool recognized = v4 ? settings.version == 4
+                               : store_.read(std::as_writable_bytes(std::span{&settings, 1})) &&
+                                     (settings.version == 2 || settings.version == 3);
+    if (recognized && drive::Controller::valid_config(settings.motor) && settings.dictionary.x2001_01 >= 1 &&
+        settings.dictionary.x2001_01 <= 127 &&
         roller_can_valid_nominal_bitrate(settings.dictionary.x2001_02) &&
         roller_can_valid_data_bitrate(settings.dictionary.x2001_03)) {
         OD_restore_parameters(&settings.dictionary);
         // v1/v2 belong to the old motor/encoder/pinout: keep communication
         // parameters, never reuse their electrical angle or current calibration.
-        telemetry_.config = settings.version == 3 ? settings.motor : drive::MotorConfig{};
-    } else {
+        if (settings.version == 3 || (v4 && record.encoder.valid(settings.motor.pole_pairs))) {
+            telemetry_.config = settings.motor;
+            if (v4 && settings.motor.calibrated) {
+                encoder_table_ = record.encoder;
+            }
+        }
+    } else if (!v4) {
         // The journal requires the exact payload size. Probe the frozen v1
         // record separately; migration does not erase or rewrite either page.
         SavedSettingsV1 legacy{};
@@ -172,6 +183,7 @@ void Node::process(std::uint32_t elapsed_us) noexcept {
     if (channels_.telemetry.latest(telemetry_)) {
         telemetry_idle_us_ = 0;
     }
+    (void)channels_.encoder_tables.latest(encoder_table_);
     const auto reset = CO_process(co_, false, elapsed_us, nullptr);
     const auto sync = CO_process_SYNC(co_, elapsed_us, nullptr);
     processing_rpdo_ = true;
@@ -346,27 +358,33 @@ bool Node::compressed_mapping_valid() const noexcept {
 }
 bool Node::save(bool defaults) noexcept {
     if (!stopped(telemetry_.statusword) || CO_NMT_getInternalState(co_->NMT) == CO_NMT_OPERATIONAL ||
-        OD_RAM.x6040_00 != 0) {
+        OD_RAM.x6040_00 != 0 || telemetry_.calibration_request != command_.calibration_request ||
+        (telemetry_.calibration >= drive::Calibration::align &&
+         telemetry_.calibration <= drive::Calibration::settle)) {
         return false;
     }
-    SavedSettings settings{};
+    SavedSettingsV4 record{};
+    auto& settings = record.base;
     if (defaults) {
-        const auto current = OD_RAM;
-        OD_reset_defaults();
-        settings.dictionary = OD_RAM;
-        OD_RAM = current;
+        // Keep the running dictionary intact and avoid a second 1 KiB
+        // dictionary on the CAN task stack while saving the journal.
+        OD_copy_defaults(&settings.dictionary);
     } else {
         settings.motor = telemetry_.config;
         settings.motor.current_limit = OD_RAM.x2100_06;
         settings.motor.torque_constant = OD_RAM.x2100_07;
         settings.dictionary = OD_RAM;
+        if (settings.motor.calibrated) {
+            record.encoder = encoder_table_;
+        }
     }
     if (!drive::Controller::valid_config(settings.motor) ||
         !roller_can_valid_nominal_bitrate(settings.dictionary.x2001_02) ||
         !roller_can_valid_data_bitrate(settings.dictionary.x2001_03)) {
         return false;
     }
-    return store_.write(std::as_bytes(std::span{&settings, 1}));
+    return record.encoder.valid(settings.motor.pole_pairs) &&
+           store_.write(std::as_bytes(std::span{&record, 1}));
 }
 ODR_t Node::write(OD_stream_t* stream, const void* buffer, OD_size_t count, OD_size_t* written) {
     auto& node = *static_cast<Node*>(stream->object);
@@ -432,14 +450,23 @@ ODR_t Node::on_write(OD_stream_t* s, const void* b, OD_size_t n, OD_size_t* writ
                 *written = n;
                 return ODR_OK;
             }
-            if (request == 0x66666F65U || request == 0x206E6F65U) { // "eoff" / "eon "
+            const bool ekf = request == 0x66666F65U || request == 0x206E6F65U;      // "eoff" / "eon "
+            const bool table = request == 0x66666F6CU || request == 0x206E6F6CU;    // "loff" / "lon "
+            const bool harmonic = request == 0x66666F68U || request == 0x206E6F68U; // "hoff" / "hon "
+            if (ekf || table || harmonic) {
                 if (CO_NMT_getInternalState(co_->NMT) != CO_NMT_PRE_OPERATIONAL ||
                     (telemetry_.statusword & 0x6FU) != 0x40U || OD_RAM.x6040_00 != 0 ||
                     (telemetry_.calibration >= drive::Calibration::align &&
                      telemetry_.calibration <= drive::Calibration::settle)) {
                     return ODR_DATA_DEV_STATE;
                 }
-                command_.current_ekf_enabled = request == 0x206E6F65U;
+                if (ekf) {
+                    command_.current_ekf_enabled = request == 0x206E6F65U;
+                } else if (table) {
+                    command_.encoder_table_enabled = request == 0x206E6F6CU;
+                } else {
+                    command_.harmonic_enabled = request == 0x206E6F68U;
+                }
                 *written = n;
                 return ODR_OK;
             }

@@ -23,17 +23,12 @@ class ParameterJournal final : public ParameterStore {
     static constexpr std::size_t max_payload = 2000;
     explicit ParameterJournal(ParameterPages& pages) noexcept : pages_(pages) {}
     bool read(std::span<std::byte> data) noexcept override {
-        if (data.empty() || data.size() > max_payload) {
-            return false;
-        }
-        const auto a = inspect(0, data.size()), b = inspect(1, data.size());
-        const auto index = b.valid && (!a.valid || newer(b.header.sequence, a.header.sequence)) ? 1U : 0U;
-        if (!(index ? b : a).valid) {
-            return false;
-        }
-        const auto bytes = pages_.page(index).subspan(sizeof(Header), data.size());
-        std::copy(bytes.begin(), bytes.end(), data.begin());
-        return true;
+        return read_record(data, data.size());
+    }
+    // A previous firmware may have saved a shorter record after a rollback.
+    // Select the latest committed schema before probing the requested size.
+    bool read_current(std::span<std::byte> data) const noexcept {
+        return read_record(data, 0);
     }
     bool write(std::span<const std::byte> data) noexcept override {
         if (data.empty() || data.size() > max_payload) {
@@ -72,6 +67,20 @@ class ParameterJournal final : public ParameterStore {
     static constexpr std::uint64_t commit = 0x524F4C4C45523031ULL;
     static bool newer(std::uint32_t a, std::uint32_t b) noexcept {
         return a != b && (a - b) < 0x80000000U;
+    }
+    bool read_record(std::span<std::byte> data, std::size_t filter) const noexcept {
+        if (data.empty() || data.size() > max_payload) {
+            return false;
+        }
+        const auto a = inspect(0, filter), b = inspect(1, filter);
+        const auto index = b.valid && (!a.valid || newer(b.header.sequence, a.header.sequence)) ? 1U : 0U;
+        const auto& active = index ? b : a;
+        if (!active.valid || active.header.length != data.size()) {
+            return false;
+        }
+        const auto bytes = pages_.page(index).subspan(sizeof(Header), data.size());
+        std::copy(bytes.begin(), bytes.end(), data.begin());
+        return true;
     }
     static std::uint32_t checksum(const Header& header, std::span<const std::byte> payload) noexcept {
         return crc32(payload, crc32(std::as_bytes(std::span{&header, 1}).first(offsetof(Header, crc))));

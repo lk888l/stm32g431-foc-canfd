@@ -35,6 +35,13 @@ def load_trace(path, old, metadata):
     if (not np.isfinite([position, v, iq]).all() or np.ptp(position) < 1 or
             np.max(np.abs(iq)) >= r["current_limit"] * .99):
         raise ValueError(f"{path}: coverage, feedback or saturation invalidates fit")
+    # ABI 6 reports corrected output position. The cogging table always
+    # follows the physical SSI code. Older captures predate the encoder LUT.
+    if any("encoder" in x for x in rows):
+        codes = np.array([x.get("encoder", 16384) for x in rows])
+        if not np.all((codes >= 0) & (codes < 16384)):
+            raise ValueError(f"{path}: invalid raw encoder code")
+        position = metadata["direction"] * codes / 16384
     phase = (position + v * LEAD_S) % 1
     remaining = iq - np.interp(phase * len(old), np.arange(len(old)), old, period=len(old))
     return phase, remaining, r["target"], hashlib.sha256(raw).hexdigest()

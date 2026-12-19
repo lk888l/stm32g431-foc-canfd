@@ -259,6 +259,7 @@ def generate():
             "extern OD_entry_t ODList[];",
             "extern OD_t* OD;",
             "void OD_reset_defaults(void);",
+            "void OD_copy_defaults(RollerOD* destination);",
             "void OD_restore_parameters(const RollerOD* saved);",
             "void OD_restore_parameters_v1(const RollerODV1* saved);",
         ]
@@ -279,6 +280,7 @@ def generate():
         init,
         "};",
         "void OD_reset_defaults(void) { OD_RAM = defaults; }",
+        "void OD_copy_defaults(RollerOD* destination) { *destination = defaults; }",
     ]
     persistent = {
         0x1005,

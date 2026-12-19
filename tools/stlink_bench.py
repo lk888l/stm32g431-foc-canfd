@@ -21,7 +21,8 @@ ZERO_REASONS = ("none", "offset outside range", "noisy zero", "phase zero mismat
 CALIBRATION_REASONS = ("none", "prerequisites not ready", "current feedback missing",
                        "current polarity/phase response", "calibration current exceeded",
                        "encoder/nonfinite input", "sweep travel/slip", "offset concentration",
-                       "return position or speed", "interrupted", "bus voltage")
+                       "return position or speed", "interrupted", "bus voltage",
+                       "invalid or non-repeatable encoder table")
 
 
 def require_current_feedback(state):
@@ -121,8 +122,9 @@ class Bench:
             if sequence == old or sequence & 1:
                 continue
             words = self.frozen_words(self.state, 31)
-            if words[0] != 0x524C4142 or words[1] not in (2, 3, 4, 5):
+            if words[0] != 0x524C4142 or words[1] not in (2, 3, 4, 5, 6):
                 raise RuntimeError("Bench ABI mismatch: flash the matching Bench ELF")
+            self._version = words[1]
             if words[2] != sequence:
                 continue
             if self.read(self.state + 8, 1)[0] != sequence:
@@ -215,6 +217,33 @@ class Bench:
             if time.monotonic() > deadline:
                 raise TimeoutError("RX mailbox was not consumed")
 
+    def zero_capture(self):
+        """Retrieve the final 1024 startup samples before the first requested trace.
+
+        Deltas from 2048 saturate to [-128, 127] in this diagnostic only.
+        Invalid frames can be present if startup was interrupted.
+        """
+        state = self.snapshot()
+        if ("roller_zero_frames" not in self.symbols or not state.get("zero_state")
+                or state["driver_awake"] or state["pwm_channels"]):
+            raise RuntimeError("Idle bench with a completed or failed startup trace required")
+
+        def check():
+            frames = self.frozen_words(self.symbols["roller_zero_frames"], 1)[0]
+            if frames < 1024 or self.frozen_words(self.symbols["roller_trace_request"], 1)[0]:
+                raise RuntimeError("Startup trace incomplete or replaced by a capture")
+            return frames
+
+        frames = check()
+        address = self.symbols["roller_trace_data"]
+        words = [word for offset in range(0, 768, 64)
+                 for word in self.frozen_words(address + 4 * offset, 64)]
+        if check() != frames:
+            raise RuntimeError("Startup trace changed during readout")
+        samples = list(struct.iter_unpack("<3b", struct.pack("<768I", *words)))
+        start = frames % 1024
+        return dict(state=state, frames=frames, center=2048, delta=samples[start:] + samples[:start])
+
     def arm_capture(self, kind=0):
         if "roller_trace_kind" in self.symbols:
             kind_address = self.symbols["roller_trace_kind"]
@@ -274,11 +303,20 @@ class Bench:
             raise RuntimeError("Trace was replaced during readout")
         return data
 
-    def capture(self, refresh=None):
-        """Capture 96 consecutive 1 kHz samples; hardware stays running."""
-        data = self.frozen_capture(self.arm_capture(), 96, 96 * 24, refresh)
-        rows = [dict(zip(("samples", "position", "velocity", "iq", "id", "iq_target"), values))
-                for values in struct.iter_unpack("<I5f", data)]
+    @property
+    def version(self):
+        if not hasattr(self, "_version"):
+            self._version = self.frozen_words(self.state, 2)[1]
+        return self._version
+
+    def capture(self, refresh=None, *, generation=None):
+        """Capture 96 consecutive 1 kHz samples, optionally armed before a command."""
+        layout = "<I5fI" if self.version >= 6 else "<I5f"
+        if generation is None:
+            generation = self.arm_capture()
+        data = self.frozen_capture(generation, 96, 96 * struct.calcsize(layout), refresh)
+        rows = [dict(zip(("samples", "position", "velocity", "iq", "id", "iq_target", "encoder"), values))
+                for values in struct.iter_unpack(layout, data)]
         if any((b["samples"] - a["samples"]) & 0xFFFFFFFF != 20 for a, b in zip(rows, rows[1:])):
             raise RuntimeError("Trace was replaced or contains nonconsecutive samples")
         return rows
@@ -308,8 +346,67 @@ class Bench:
                              ack=bool(angle & 0x4000), marked=bool(angle & 0x8000)))
         return rows
 
-    def peak_capture(self, refresh=None):
-        generation = self.arm_capture(2)
+    def current_capture(self, refresh=None, *, decimate=False):
+        """Capture ADC, Park angle, dq estimate and target in the same PWM periods."""
+        stride = 20 if decimate else 1
+        generation = self.arm_capture(4 if decimate else 3)
+        data = self.frozen_capture(generation, 96, 96 * 32, refresh)
+        first, _ = self.capture_ticks(generation, 95, stride)
+        rows = []
+        for i, values in enumerate(struct.iter_unpack("<7f2H", data)):
+            ia, ib, ic, angle, id_, iq, target, mask, code = values
+            if (mask > 7 or code > 16384 or not 0 <= angle < math.tau or
+                    not all(math.isfinite(v) for v in values[:7])):
+                raise RuntimeError("Invalid current trace")
+            rows.append(dict(samples=(first + i * stride) & 0xFFFFFFFF, raw_abc=[ia, ib, ic],
+                             electrical_angle=angle, id=id_, iq=iq, iq_target=target,
+                             mask=mask, encoder=code))
+        return rows
+
+    def rank_capture(self, refresh=None, *, wake_generation=None):
+        """Capture each aperture before median selection, including the simultaneous bus ADC."""
+        generation = self.arm_capture(6) if wake_generation is None else wake_generation
+        data = self.frozen_capture(generation, 96, 96 * 32, refresh)
+        first, _ = self.capture_ticks(generation, 95, 1)
+        rows = []
+        for i, values in enumerate(struct.iter_unpack("<16H", data)):
+            if max(values[:14]) > 4095 or values[14] > 7 or values[15] > 16384:
+                raise RuntimeError("Invalid ADC ranks")
+            rows.append(dict(samples=(first + i) & 0xFFFFFFFF, mask=values[14], encoder=values[15],
+                             a=values[:6:2], b=values[1:6:2], c=values[6:12:2], bus=values[7:12:2]))
+        return rows
+
+    def encoder_capture(self, refresh=None):
+        """Raw absolute SSI code and direction-adjusted corrected position modulo one turn."""
+        generation = self.arm_capture(5)
+        data = self.frozen_capture(generation, 512, 512 * 6, refresh)
+        first, _ = self.capture_ticks(generation, 511, 20)
+        rows = []
+        for i, (raw, corrected, target) in enumerate(struct.iter_unpack("<HHh", data)):
+            if raw >= 16384 or corrected >= 16384:
+                raise RuntimeError("Missing SSI sample in encoder trace")
+            rows.append(dict(samples=(first + i * 20) & 0xFFFFFFFF, raw=raw, corrected=corrected,
+                             iq_target=target / 1000))
+        return rows
+
+    def encoder_table(self):
+        """Return the raw-coordinate mechanical correction in signed 1/64-count units."""
+        state = self.snapshot()
+        if self.version < 6 or state["driver_awake"] or state["calibration"] != 4:
+            raise RuntimeError("Encoder table readout requires an idle calibrated Bench ABI 6 drive")
+        data = self.frozen_capture(self.arm_capture(8), 1, 132)
+        *table, enabled = struct.unpack("<64hI", data)
+        if (enabled != 1 or abs(sum(table)) > 64 * 64 or
+                max(abs(a-b) for a, b in zip(table, table[1:] + table[:1])) > 256*64//5 or
+                max(map(abs, table))*state["pole_pairs"] > 64*16384/math.tau):
+            raise RuntimeError("Missing or invalid encoder correction table")
+        return table
+
+    def peak_capture(self, refresh=None, *, generation=None):
+        # A step trial arms the continuous 100 ms capture before the SDO
+        # write. Starting a second capture here would lose the transient.
+        if generation is None:
+            generation = self.arm_capture(2)
         data = self.frozen_capture(generation, 2000, 8 * 56, refresh)
         first, last = self.capture_ticks(generation, 1999, 1)
         peaks = []
@@ -557,6 +654,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="operation", required=True)
     for name in ("inspect", "stop", "fault-reset"):
         sub.add_parser(name)
+    sub.add_parser("zero-trace", help="Read the startup ADC trace before any other capture")
     sub.add_parser("cogging").add_argument("setting", choices=("on", "off"))
     calibration = sub.add_parser("calibrate")
     calibration.add_argument("--save", action="store_true")
@@ -617,6 +715,14 @@ def main(argv=None):
         if args.operation == "inspect":
             print(json.dumps(initial, indent=2))
             return
+        if args.operation == "zero-trace":
+            report = json.dumps(bench.zero_capture(), indent=2)
+            if args.output:
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                args.output.write_text(report + "\n", encoding="utf8")
+            else:
+                print(report)
+            return
         try:
             if args.operation == "fault-reset":
                 bench.reset_fault()
@@ -647,6 +753,8 @@ def main(argv=None):
                 else:
                     raise TimeoutError("Calibration did not finish")
                 bench.stop()
+                if getattr(bench, "_version", 0) >= 6:
+                    records[-1]["encoder_table_q6"] = bench.encoder_table()
                 if args.save:
                     bench.sdo(0x1010, 1, 0x65766173)
                     time.sleep(0.02)

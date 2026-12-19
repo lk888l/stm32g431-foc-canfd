@@ -1,5 +1,7 @@
 # 空载 MIT 连续旋转与相电流 EKF 台架记录
 
+> 本文记录 2026-12-06 的固件。大 Kd 复测、编码器修正和新版 EKF 见[后续 CAN0 验证](mit-observer-can0.md)。
+
 2026-12-06 在固定、空载的 4015 电机上测试。主站复用 `cf-gui` 独立 FOC App 的 `foc-drive` 库，通过 HexMeow 的物理 can0 向节点 1 发送浮点 MIT 指令，周期 10 ms，仲裁段 1 Mbit/s，FD 数据段 5 Mbit/s。ST-Link 用于烧录、Flash 读回和同步采样。上次手输的 MIT 参数无法从 App 恢复。本次以 ±2 rev/s 为复现工况，电流目标上限 0.300 A，前馈力矩沿转动方向取 0.0119 N·m。
 
 ## 齿槽补偿与持续旋转

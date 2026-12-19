@@ -1,6 +1,6 @@
 # 4015 电机调试记录 · 2026-11-17
 
-本文保留首轮校准和补偿试验的历史配置及数据。当前固件的测速、增益、高速补偿渐退与新增验收见 [第二轮性能优化记录](motor-performance.md)。
+本文保留首轮校准和补偿试验的历史配置及数据。后续改动见[第二轮性能优化记录](motor-performance.md)和[MIT 观测器与双向编码器校准](mit-observer-can0.md)。使用新版 Bench 采集慢扫时，保留 JSON 末帧的 `encoder_table_q6` 字段。拟合工具用它校正 Park 角，仍用原始位置索引齿槽电流表。
 
 用户确认电机已固定、保持空载，授权带电校准和运动测试；暂未连接 CAN 收发器。本次使用 ST-Link/OpenOCD 和 Bench 的 CANopen SWD 邮箱完成控制，未跳过状态机直接修改控制器内部目标。板上保留 Bench 固件，测试结束后回 Pre-operational、控制字 0、PB10 低、三相 PWM 关闭，不会重启自动运行。
 

@@ -12,13 +12,17 @@ struct SavedSettings {
     drive::MotorConfig motor{};
     RollerOD dictionary{};
 };
+struct SavedSettingsV4 {
+    SavedSettings base{.version = 4};
+    control::EncoderTable encoder{};
+};
 struct SavedSettingsV1 {
     std::uint32_t version{1};
     drive::MotorConfig motor{};
     RollerODV1 dictionary{};
 };
 static_assert(sizeof(RollerODV1) == 768 && sizeof(SavedSettingsV1) == 788);
-static_assert(sizeof(SavedSettings) <= 2000);
+static_assert(sizeof(SavedSettings) == 1044 && sizeof(SavedSettingsV4) == 1176);
 class Node final : public Module {
   public:
     Node(RollerCanTransport& transport, Channels& channels, ParameterStore& store) noexcept
@@ -27,6 +31,9 @@ class Node final : public Module {
         return "canopen";
     }
     [[nodiscard]] drive::MotorConfig load_settings() noexcept;
+    [[nodiscard]] const control::EncoderTable& encoder_table() const noexcept {
+        return encoder_table_;
+    }
     void receive(const RollerCanFrame& frame) noexcept;
     void process(std::uint32_t elapsed_us) noexcept;
     [[nodiscard]] CO_t* stack() noexcept {
@@ -56,6 +63,7 @@ class Node final : public Module {
     RollerOD rpdo_snapshot_{};
     drive::Command command_{};
     drive::Telemetry telemetry_{};
+    control::EncoderTable encoder_table_{};
     drive::Fault reported_fault_{};
     std::uint32_t command_idle_us_{}, sequence_{}, telemetry_idle_us_{};
     bool reset_requested_{}, seen_motion_command_{}, processing_rpdo_{}, invalid_pdo_{};

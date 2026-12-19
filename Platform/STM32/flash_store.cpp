@@ -33,7 +33,7 @@ Stm32Pages pages;
 ParameterJournal journal{pages};
 } // namespace
 bool FlashStore::read(std::span<std::byte> data) noexcept {
-    return journal.read(data);
+    return journal.read_current(data);
 }
 bool FlashStore::write(std::span<const std::byte> data) noexcept {
     if (data.empty() || data.size() > ParameterJournal::max_payload || (TIM1->CCER & TIM_CCER_CC1E)) {

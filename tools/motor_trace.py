@@ -64,6 +64,12 @@ def summarize(report):
                   current_peak=max(math.hypot(r["iq"], r["id"]) for c in captures for r in c),
                   current_limit_fraction=statistics.mean(abs(r["iq_target"]) >= report["current_limit"]*0.99
                                                         for r in tail))
+    if "encoder" in tail[0]:
+        if not all(0 <= r["encoder"] < 16384 for r in tail):
+            raise ValueError("Missing raw encoder measurement")
+        raw = [(((b["encoder"] - a["encoder"] + 8192) % 16384) - 8192) / (16384 * 0.01)
+               for c in captures for a, b in zip(c, c[10:]) if elapsed(a) >= report["settle"]]
+        result["raw_velocity_10ms_std"] = statistics.pstdev(raw)
     if states and "voltage_a" in states[0]:
         utilization = [math.sqrt(2*(r["voltage_a"]**2+r["voltage_b"]**2+r["voltage_c"]**2))/r["bus"]
                        for r in states]

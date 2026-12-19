@@ -11,6 +11,12 @@ inline constexpr float pi = std::numbers::pi_v<float>;
 inline constexpr float tau = 2.0F * pi;
 inline constexpr std::int32_t encoder_cpr = 16384;
 inline float count_difference_turns(std::int64_t difference) noexcept {
+    // Avoid a software 64-bit conversion for ordinary position errors. The
+    // continuous multi-turn position and wide fallback retain their range.
+    if (difference >= std::numeric_limits<std::int32_t>::min() &&
+        difference <= std::numeric_limits<std::int32_t>::max()) {
+        return static_cast<float>(static_cast<std::int32_t>(difference)) / encoder_cpr;
+    }
     return static_cast<float>(difference) / encoder_cpr;
 }
 
@@ -73,7 +79,7 @@ inline float wrap(float radians) noexcept {
     // Encoder electrical angles are bounded by 32 pole pairs. Avoid libm's
     // general remainder loop on that path; retain it for arbitrary host inputs.
     if (std::abs(radians) < 64.0F * tau) {
-        radians -= static_cast<float>(static_cast<std::int32_t>(radians / tau)) * tau;
+        radians -= static_cast<float>(static_cast<std::int32_t>(radians * (1.0F / tau))) * tau;
     } else {
         radians = std::fmod(radians, tau);
     }
@@ -86,22 +92,38 @@ inline float wrap_signed(float radians) noexcept {
     return wrap(radians + pi) - pi;
 }
 inline AlphaBeta clarke(Abc i) noexcept {
-    return {(2.0F * i.a - i.b - i.c) / 3.0F, (i.b - i.c) / sqrt3};
+    return {(2.0F * i.a - i.b - i.c) * (1.0F / 3.0F), (i.b - i.c) * (1.0F / sqrt3)};
 }
 inline Dq park(AlphaBeta i, float sine, float cosine) noexcept {
     return {i.alpha * cosine + i.beta * sine, -i.alpha * sine + i.beta * cosine};
+}
+// Rotate the measured Park frame to the PWM latch time. For the normal
+// operating range the next omitted cosine term is <= 0.2^6/720. Larger
+// phase advances (other motors or test inputs) retain a full trig call.
+inline SinCos advance_frame(SinCos sc, float angle, float advance, Trigonometry trig) noexcept {
+    if (std::abs(advance) > 0.2F) {
+        return trig(wrap(angle + advance));
+    }
+    const float x2 = advance * advance;
+    const float cosine = 1.0F + x2 * (-0.5F + x2 * (1.0F / 24.0F));
+    const float sine = advance * (1.0F + x2 * (-1.0F / 6.0F + x2 * (1.0F / 120.0F)));
+    return {sc.sine * cosine + sc.cosine * sine, sc.cosine * cosine - sc.sine * sine};
 }
 inline AlphaBeta inverse_park(Dq v, float sine, float cosine) noexcept {
     return {v.d * cosine - v.q * sine, v.d * sine + v.q * cosine};
 }
 inline Dq limit_vector(Dq v, float limit) noexcept {
+    // Test the squared norm first. All normal bus voltages are within
+    // this range. Ordered comparison also rejects NaN and overflow.
+    if (limit > 1.0e-15F && limit < 1.0e15F && v.d * v.d + v.q * v.q <= limit * limit) {
+        return v;
+    }
     if (!std::isfinite(v.d) || !std::isfinite(v.q) || !std::isfinite(limit) || !(limit > 0)) {
         return {};
     }
     const auto maximum = std::max(std::abs(v.d), std::abs(v.q));
-    // Most current-loop outputs are unsaturated. The inscribed square needs
-    // no square root; normalize the remaining cases to avoid float overflow.
-    if (maximum <= limit * 0.70710678F) {
+    // Scale by the largest component before normalizing extremes.
+    if (maximum == 0) {
         return v;
     }
     const auto d = v.d / maximum, q = v.q / maximum;
@@ -114,13 +136,14 @@ inline Abc svpwm(AlphaBeta v, float bus) noexcept {
     }
     const Abc phase{v.alpha, -0.5F * v.alpha + 0.5F * sqrt3 * v.beta,
                     -0.5F * v.alpha - 0.5F * sqrt3 * v.beta};
-    const auto common =
-        -0.5F * (std::max({phase.a, phase.b, phase.c}) + std::min({phase.a, phase.b, phase.c}));
+    const auto high = std::max(phase.a, std::max(phase.b, phase.c));
+    const auto low = std::min(phase.a, std::min(phase.b, phase.c));
+    const auto common = -0.5F * (high + low);
     // Full linear SVPWM: |Vdq| <= Vbus/sqrt(3), no artificial zero-vector margin.
     // Scale the whole vector if a caller requests outside the hexagon.
-    const float span = std::max({phase.a, phase.b, phase.c}) - std::min({phase.a, phase.b, phase.c});
-    const float scale = span > bus ? bus / span : 1.0F;
-    const auto duty = [=](float x) { return std::clamp(0.5F + (x + common) * scale / bus, 0.0F, 1.0F); };
+    const float span = high - low;
+    const float scale = 1.0F / std::max(bus, span);
+    const auto duty = [=](float x) { return std::clamp(0.5F + (x + common) * scale, 0.0F, 1.0F); };
     return {duty(phase.a), duty(phase.b), duty(phase.c)};
 }
 class Pi {
@@ -137,6 +160,10 @@ class Pi {
         }
         const auto candidate = integral_ + ki_ * error * dt;
         const auto raw = kp_ * error + candidate;
+        if (std::abs(raw) <= limit && std::abs(candidate) <= limit) {
+            integral_ = candidate;
+            return raw;
+        }
         const auto output = std::clamp(raw, -limit, limit);
         // Conditional integration lets a saturated controller unwind immediately.
         if (raw == output || error * raw < 0.0F) {
@@ -169,52 +196,52 @@ inline float velocity_ramp(float value, float target, float acceleration, float 
     return slew(value, target, std::abs(target) < std::abs(value) ? deceleration : acceleration, dt);
 }
 // Differentiate over a short time window before filtering. At 20 kHz a single
-// 14-bit encoder count would otherwise become a 1.22 rev/s impulse. Keeping
-// local angle increments also avoids loss of resolution after many full turns.
+// 14-bit encoder count would otherwise become a 1.22 rev/s impulse. Store
+// endpoints, not a rolling float sum that needs a periodic O(20) rebase
+// on the same tick as the 1 kHz motion controller. The angle plausibility
+// limit guarantees less than half a revolution in a 1 ms window.
 class VelocityWindow {
   public:
-    float update(float delta, float dt) noexcept {
-        while (count_ && (count_ == history_.size() || elapsed_ + dt > 0.00100001F)) {
-            displacement_ -= history_[oldest_].delta;
-            elapsed_ -= history_[oldest_].dt;
-            oldest_ = (oldest_ + 1U) % history_.size();
+    float update(float previous, float angle, float dt) noexcept {
+        if (dt >= 0.001F) {
+            reset();
+            return difference(angle, previous) / dt;
+        }
+        if (count_ == angles_.size() && elapsed_us_ == 1000U && dt == 0.00005F &&
+            intervals_[oldest_] == 50U) {
+            angles_[oldest_] = previous;
+            if (++oldest_ == angles_.size()) {
+                oldest_ = 0;
+            }
+            return difference(angle, angles_[oldest_]) * 1000.0F;
+        }
+        // Valid SSI frames are separated by integer multiples of 50 us.
+        const auto us = std::max(1U, static_cast<unsigned>(dt * 1.0e6F + 0.5F));
+        while (count_ && (count_ == angles_.size() || elapsed_us_ + us > 1000U)) {
+            elapsed_us_ -= intervals_[oldest_];
+            oldest_ = (oldest_ + 1U) % angles_.size();
             --count_;
         }
-        if (!count_) {
-            displacement_ = elapsed_ = 0;
-        }
-        history_[(oldest_ + count_) % history_.size()] = {delta, dt};
+        const auto next = (oldest_ + count_) % angles_.size();
+        angles_[next] = previous;
+        intervals_[next] = static_cast<std::uint16_t>(us);
         ++count_;
-        displacement_ += delta;
-        elapsed_ += dt;
-        // Rebase once per window: subtract/add rounding must not leave a
-        // fictitious speed after a long run followed by standstill.
-        if (++updates_ == history_.size()) {
-            displacement_ = elapsed_ = 0;
-            auto index = oldest_;
-            for (std::size_t n = 0; n < count_; ++n) {
-                displacement_ += history_[index].delta;
-                elapsed_ += history_[index].dt;
-                if (++index == history_.size()) {
-                    index = 0;
-                }
-            }
-            updates_ = 0;
-        }
-        return displacement_ / elapsed_;
+        elapsed_us_ += us;
+        return difference(angle, angles_[oldest_]) * (1.0e6F / static_cast<float>(elapsed_us_));
     }
     void reset() noexcept {
-        oldest_ = count_ = updates_ = 0;
-        displacement_ = elapsed_ = 0;
+        oldest_ = count_ = elapsed_us_ = 0;
     }
 
   private:
-    struct Increment {
-        float delta{}, dt{};
-    };
-    std::array<Increment, 20> history_{};
-    std::size_t oldest_{}, count_{}, updates_{};
-    float displacement_{}, elapsed_{};
+    static float difference(float angle, float previous) noexcept {
+        const float raw = angle - previous;
+        return raw > pi ? raw - tau : (raw < -pi ? raw + tau : raw);
+    }
+    std::array<float, 20> angles_{};
+    std::array<std::uint16_t, 20> intervals_{};
+    std::size_t oldest_{}, count_{};
+    unsigned elapsed_us_{};
 };
 class AngleTracker {
   public:
@@ -228,13 +255,19 @@ class AngleTracker {
             turns_ = 0;
         }
         previous_ = angle;
+        corrected_ = angle;
         previous_code_ = angle_code(angle);
+        reset_velocity();
+        valid_ = true;
+    }
+    void reset_velocity() noexcept {
         velocity_ = 0;
         window_velocity_ = 0;
         velocity_window_.reset();
-        valid_ = true;
+        have_endpoint_ = false;
     }
-    bool update(float angle, float dt, std::uint16_t code = encoder_cpr) noexcept {
+    bool update(float angle, float dt, std::uint16_t code = encoder_cpr,
+                float correction_counts = 0) noexcept {
         if (!std::isfinite(angle) || angle < 0 || angle >= tau || !(dt > 0)) {
             return false;
         }
@@ -242,6 +275,9 @@ class AngleTracker {
             previous_ = angle;
             previous_code_ = code < encoder_cpr ? code : angle_code(angle);
             valid_ = true;
+            have_endpoint_ = true;
+            corrected_ = angle + correction_counts * (tau / encoder_cpr);
+            velocity_endpoint_ = corrected_;
             return true;
         }
         const auto raw = angle - previous_;
@@ -253,13 +289,31 @@ class AngleTracker {
         if (!advance_turn(raw)) {
             return false;
         }
-        previous_ = angle;
-        previous_code_ = code < encoder_cpr ? code : angle_code(angle);
         // 1 ms differentiation window + 0.25 ms low-pass: approximately
         // 0.75 ms low-frequency delay, with less quantization noise than a
         // one-sample derivative. Missing frames retain their actual duration.
-        window_velocity_ = velocity_window_.update(delta, dt);
-        velocity_ += (window_velocity_ - velocity_) * (dt / (0.00025F + dt));
+        const float corrected = angle + correction_counts * (tau / encoder_cpr);
+        float endpoint = corrected;
+        if (have_endpoint_) {
+            if (code < encoder_cpr) {
+                // A code denotes a quantization interval. Project the previous
+                // estimate into that interval. Adjacent codes share an edge,
+                // so chatter there cannot generate alternating damping torque.
+                // Monotone motion retains every count after the first edge.
+                constexpr float half = 0.5F * (tau / encoder_cpr);
+                const float d = corrected - velocity_endpoint_;
+                const float change = d > pi ? d - tau : (d < -pi ? d + tau : d);
+                endpoint -= std::clamp(change, -half, half);
+            }
+            window_velocity_ = velocity_window_.update(velocity_endpoint_, endpoint, dt);
+        }
+        velocity_endpoint_ = endpoint;
+        have_endpoint_ = true;
+        corrected_ = corrected;
+        previous_ = angle;
+        previous_code_ = code < encoder_cpr ? code : angle_code(angle);
+        const float gain = dt == 0.00005F ? (1.0F / 6.0F) : dt / (0.00025F + dt);
+        velocity_ += (window_velocity_ - velocity_) * gain;
         if (std::abs(velocity_) < 1.0e-6F) {
             velocity_ = 0;
         }
@@ -274,7 +328,10 @@ class AngleTracker {
         return static_cast<std::int64_t>(turns_) * encoder_cpr + previous_code_;
     }
     [[nodiscard]] float position_turns(float predicted_radians) const noexcept {
-        return static_cast<float>(turns_) + (previous_ + predicted_radians) / tau;
+        return static_cast<float>(turns_) + (corrected_ + predicted_radians) * (1.0F / tau);
+    }
+    [[nodiscard]] float corrected_angle() const noexcept {
+        return corrected_;
     }
     [[nodiscard]] float window_velocity() const noexcept {
         return window_velocity_;
@@ -301,10 +358,10 @@ class AngleTracker {
         }
         return true;
     }
-    float previous_{}, velocity_{}, window_velocity_{};
+    float previous_{}, corrected_{}, velocity_endpoint_{}, velocity_{}, window_velocity_{};
     VelocityWindow velocity_window_{};
     std::int32_t turns_{};
     std::uint16_t previous_code_{};
-    bool valid_{};
+    bool valid_{}, have_endpoint_{};
 };
 } // namespace roller::control

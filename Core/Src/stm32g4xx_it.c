@@ -180,11 +180,37 @@ void DebugMon_Handler(void)
 void DMA1_Channel1_IRQHandler(void)
 {
   /* USER CODE BEGIN DMA1_Channel1_IRQn 0 */
-
+  const uint32_t started = DWT->CYCCNT;
+  /* ADC12 uses a dedicated circular stream, externally triggered by TIM1.
+     Only dispatch a single clean half/full event here. Errors, a pending
+     second event, and start/stop transitions retain the HAL handler. */
+  const uint32_t flags = DMA1->ISR & (DMA_ISR_HTIF1 | DMA_ISR_TCIF1 | DMA_ISR_TEIF1);
+  const uint32_t running = DMA_CCR_CIRC | DMA_CCR_EN | DMA_CCR_HTIE | DMA_CCR_TCIE;
+  if ((flags == DMA_ISR_HTIF1 || flags == DMA_ISR_TCIF1) &&
+      (DMA1_Channel1->CCR & running) == running &&
+      (hadc1.State & (HAL_ADC_STATE_ERROR_INTERNAL | HAL_ADC_STATE_ERROR_DMA)) == 0U)
+  {
+    if (flags == DMA_ISR_HTIF1)
+    {
+      DMA1->IFCR = DMA_IFCR_CHTIF1;
+      HAL_ADC_ConvHalfCpltCallback(&hadc1);
+    }
+    else
+    {
+      DMA1->IFCR = DMA_IFCR_CTCIF1;
+      /* Same completion bookkeeping as HAL_DMA_IRQHandler / ADC_DMAConvCplt
+         for a continuously armed external trigger. */
+      __HAL_UNLOCK(&hdma_adc1);
+      SET_BIT(hadc1.State, HAL_ADC_STATE_REG_EOC);
+      HAL_ADC_ConvCpltCallback(&hadc1);
+    }
+    roller_app_adc_irq_end(started);
+    return;
+  }
   /* USER CODE END DMA1_Channel1_IRQn 0 */
   HAL_DMA_IRQHandler(&hdma_adc1);
   /* USER CODE BEGIN DMA1_Channel1_IRQn 1 */
-
+  roller_app_adc_irq_end(started);
   /* USER CODE END DMA1_Channel1_IRQn 1 */
 }
 

@@ -12,6 +12,7 @@
 #include "tim.h"
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #ifdef ROLLER_BENCH
 #include "bench.hpp"
 #endif
@@ -26,13 +27,10 @@ RollerCanTransport can_transport = roller::bench::transport();
 RollerCanTransport can_transport = board.can_transport();
 #endif
 roller::protocol::Node node{can_transport, channels, storage};
-roller::drive::Controller controller;
+std::optional<roller::drive::Controller> drive_controller;
 roller::ModuleManager<2> modules;
 roller::rtos::StaticTask<1024> can_task;
 roller::rtos::StaticTask<256> supervisor_task;
-std::uint32_t frame_start_cycle{};
-void control_ready();
-roller::drive::ValidatedCommand incoming_command;
 struct DebugStatus {
     volatile std::uint32_t panic{}, can_stack_free{}, supervisor_stack_free{}, sample_count{},
         max_isr_cycles{};
@@ -58,53 +56,59 @@ void begin_frame(unsigned half) {
     if (!board.sampling()) {
         return;
     }
+#ifdef ROLLER_BENCH
     const auto start = DWT->CYCCNT;
-    frame_start_cycle = start;
-    (void)board.begin_sample(half, control_ready);
-}
-void control_ready() {
-    if (!board.sampling()) {
+#endif
+    if (!board.begin_sample(half)) {
         return;
     }
     // ADC DMA completes after the SSI transfer. Missing data is predicted;
     // this ISR never waits for an encoder transaction.
-    const auto start = frame_start_cycle;
-    if (auto fault = channels.asynchronous_fault.exchange(0, std::memory_order_acq_rel); fault) {
+    auto& controller = *drive_controller;
+    if (channels.asynchronous_fault.load(std::memory_order_relaxed)) {
+        const auto fault = channels.asynchronous_fault.exchange(0, std::memory_order_acq_rel);
         controller.trip(static_cast<roller::drive::Fault>(fault));
     }
-    if (channels.commands.latest(incoming_command)) {
-        controller.command(incoming_command);
-    }
-    const auto sample = board.sample();
+    channels.commands.consume_latest([&](const auto& command) { controller.command(command); });
+    const auto& sample = board.sample();
 #ifdef ROLLER_BENCH
     const auto sampled = DWT->CYCCNT;
 #endif
+    const auto previous_calibration = controller.telemetry().calibration;
     const auto output = controller.step(sample);
 #ifdef ROLLER_BENCH
     const auto controlled = DWT->CYCCNT;
 #endif
     board.apply(output);
+    if (previous_calibration == roller::drive::Calibration::settle &&
+        controller.telemetry().calibration == roller::drive::Calibration::complete) {
+        (void)channels.encoder_tables.push(controller.encoder_table());
+    }
 #ifdef ROLLER_BENCH
     roller::bench::record(start, sampled, controlled, DWT->CYCCNT);
 #endif
-    const auto count = channels.sample_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (count % 20 == 0) {
+    const auto count = controller.telemetry().samples;
+    channels.sample_count.store(count, std::memory_order_relaxed);
+    // Keep the 1 kHz telemetry copy off the motion-loop tick. The producer
+    // is the only writer and the watchdog only needs monotonic progress.
+    if (count % 20 == 1) {
         (void)channels.telemetry.push(controller.telemetry());
     }
 #ifdef ROLLER_BENCH
-    roller::bench::trace(controller, incoming_command.get(), sample, board.sampled_duty());
+    roller::bench::trace(controller, controller.commanded(), sample, board.sampled_duty(),
+                         board.sampled_ranks());
 #endif
-    const auto elapsed = DWT->CYCCNT - start;
-    if (elapsed > channels.isr_max_cycles.load(std::memory_order_relaxed)) {
-        channels.isr_max_cycles.store(elapsed, std::memory_order_relaxed);
-    }
     roller_hardware.warnings = controller.telemetry().warnings;
 }
 } // namespace
-extern "C" void roller_app_encoder_trigger() {
-    if (!board.sampling()) {
-        return;
+extern "C" void roller_app_adc_irq_end(std::uint32_t started) {
+    // Include HAL's DMA/ADC dispatch, callbacks and nested TIM1/SSI handlers.
+    const auto elapsed = DWT->CYCCNT - started;
+    if (elapsed > channels.isr_max_cycles.load(std::memory_order_relaxed)) {
+        channels.isr_max_cycles.store(elapsed, std::memory_order_relaxed);
     }
+}
+extern "C" void roller_app_encoder_trigger() {
     // No Controller access here: TIM1 may preempt the ADC control calculation.
     board.encoder_trigger();
 }
@@ -148,7 +152,10 @@ extern "C" void vApplicationStackOverflowHook(TaskHandle_t, char*) {
     roller_panic("stack overflow");
 }
 extern "C" void roller_app_start() {
-    controller = roller::drive::Controller{node.load_settings(), roller::platform::cordic_sincos};
+    // Construct in static storage. The calibration working set should never
+    // share the startup stack with the Flash journal and legacy settings.
+    const auto settings = node.load_settings();
+    drive_controller.emplace(settings, roller::platform::cordic_sincos, node.encoder_table());
     if (!modules.add(board) || !modules.add(node) || !modules.start()) {
         roller_panic("module initialization");
     }

@@ -309,6 +309,7 @@ extern RollerOD OD_RAM;
 extern OD_entry_t ODList[];
 extern OD_t* OD;
 void OD_reset_defaults(void);
+void OD_copy_defaults(RollerOD* destination);
 void OD_restore_parameters(const RollerOD* saved);
 void OD_restore_parameters_v1(const RollerODV1* saved);
 #define OD_ENTRY_H1000 (&ODList[0])

@@ -1,7 +1,11 @@
 #pragma once
+#include "roller/control/cogging.hpp"
 #include "roller/control/current_ekf.hpp"
 #include "roller/control/current_observer.hpp"
+#include "roller/control/encoder_table.hpp"
+#include "roller/control/harmonic.hpp"
 #include "roller/control/math.hpp"
+#include "roller/control/velocity_observer.hpp"
 #include "roller/drive/state_machine.hpp"
 #include <cstdint>
 #include <optional>
@@ -56,7 +60,8 @@ enum class CalibrationReason : std::uint8_t {
     concentration,
     return_position,
     interrupted,
-    bus_voltage
+    bus_voltage,
+    encoder_table
 };
 struct MotorConfig {
     float electrical_offset{};
@@ -75,6 +80,8 @@ struct Command {
     bool calibration_slow{};
     bool cogging_enabled{true};
     bool current_ekf_enabled{true};
+    bool encoder_table_enabled{true};
+    bool harmonic_enabled{true};
     // Revolutions and revolutions/second. Mode 1 uses the continuous encoder
     // position; mode -1 wraps absolute/relative requests to the nearest turn.
     float position{}, velocity{};
@@ -92,10 +99,15 @@ class ValidatedCommand {
     const Command& get() const noexcept {
         return value_;
     }
+    std::int32_t mit_counts() const noexcept {
+        return mit_counts_;
+    }
 
   private:
-    explicit ValidatedCommand(const Command& command) noexcept : value_(command) {}
+    explicit ValidatedCommand(const Command& command) noexcept
+        : value_(command), mit_counts_(control::command_counts(command.mit_position)) {}
     Command value_{};
+    std::int32_t mit_counts_{};
 };
 struct Sample {
     control::Abc current{};
@@ -108,6 +120,7 @@ struct Sample {
     bool current_zero_failed{};
     bool power_ready{true}; // Board wake delay; defaults true for portable callers.
     std::uint16_t encoder_counts{control::encoder_cpr}; // Angle-only callers use the sentinel.
+    control::CurrentApertures apertures{};
 };
 struct Output {
     control::Abc duty{0.5F, 0.5F, 0.5F};
@@ -125,20 +138,27 @@ struct Telemetry {
     MotorConfig config{};
     CalibrationReason calibration_reason{};
     std::uint32_t calibration_ticks{}, calibration_points{};
+    std::uint32_t calibration_request{};
     float calibration_concentration{}, calibration_travel{}, iq_target{};
     float calibration_angle{}, current_electrical_angle{};
 };
 class Controller {
   public:
     static constexpr float dt = 1.0F / 20000.0F;
-    explicit Controller(MotorConfig config = {},
-                        control::Trigonometry trig = control::software_sincos) noexcept
-        : config_(config), trig_(trig ? trig : control::software_sincos) {
-        telemetry_.config = config_;
-        calibration_ = config.calibrated ? Calibration::complete : Calibration::required;
-        if (!valid_config(config_)) {
+    explicit Controller(MotorConfig config = {}, control::Trigonometry trig = control::software_sincos,
+                        const control::EncoderTable& table = {}) noexcept
+        : config_(config), trig_(trig ? trig : control::software_sincos), encoder_table_(table) {
+        if (!valid_config(config_) || !table.valid(config.pole_pairs)) {
+            // A fault reset must never activate a rejected map. A valid motor
+            // configuration can be commissioned again after clearing the fault.
+            encoder_table_ = {};
+            config_.calibrated = 0;
             fault_ = Fault::configuration;
         }
+        telemetry_.config = config_;
+        cogging_matches_ =
+            control::cogging_matches(config.electrical_offset, config.pole_pairs, config.direction);
+        calibration_ = config_.calibrated ? Calibration::complete : Calibration::required;
     }
     void command(const Command& value) noexcept;
     void command(const ValidatedCommand& value) noexcept;
@@ -146,9 +166,15 @@ class Controller {
     [[nodiscard]] const Telemetry& telemetry() const noexcept {
         return telemetry_;
     }
+    [[nodiscard]] const Command& commanded() const noexcept {
+        return command_;
+    }
     [[nodiscard]] std::int64_t position_counts() const noexcept {
-        const auto counts = tracker_.counts();
+        const auto counts = tracker_.counts() + position_correction_;
         return config_.direction < 0 ? -counts : counts;
+    }
+    [[nodiscard]] const control::EncoderTable& encoder_table() const noexcept {
+        return encoder_table_;
     }
     void trip(Fault fault) noexcept {
         if (fault_ == Fault::none) {
@@ -163,22 +189,29 @@ class Controller {
     Output fail_calibration(CalibrationReason reason) noexcept;
     void outer_step(const Sample& sample) noexcept;
     void reset_loops() noexcept;
-    float cogging_feedforward(const Sample& sample) const noexcept;
+    float cogging_feedforward(const Sample& sample) noexcept;
     MotorConfig config_;
     control::Trigonometry trig_;
     Command command_{};
+    std::int32_t mit_counts_{};
     Telemetry telemetry_{};
     StateMachine state_{};
     control::AngleTracker tracker_{};
+    control::EncoderTable encoder_table_{};
+    control::EncoderSweep sweep_{};
+    std::int32_t position_correction_{};
+    bool correcting_{};
     control::Pi d_pi_{control::motor_inductance * control::tau * control::current_bandwidth,
-                      control::motor_resistance * control::tau * control::current_bandwidth},
+                      control::motor_resistance* control::tau* control::current_bandwidth},
         q_pi_{control::motor_inductance * control::tau * control::current_bandwidth,
-              control::motor_resistance * control::tau * control::current_bandwidth},
+              control::motor_resistance* control::tau* control::current_bandwidth},
         velocity_pi_{0.03F, 3.0F};
     control::CurrentObserver observer_{};
     control::CurrentEkf current_ekf_{};
+    control::VelocityObserver velocity_observer_{};
+    control::HarmonicCompensator harmonic_{};
     control::AlphaBeta previous_voltage_{};
-    bool ekf_active_{};
+    bool ekf_active_{}, cogging_matches_{};
     Output previous_output_{};
     std::uint32_t missed_angles_{}, calibration_segments_{}, offset_count_{};
     float last_angle_{}, offset_sine_{}, offset_cosine_{};
@@ -189,7 +222,8 @@ class Controller {
     std::uint32_t ticks_{}, command_age_{}, calibration_tick_{}, calibration_seen_{};
     std::uint16_t previous_cw_{}, following_ticks_{};
     float iq_target_{}, iq_feedback_{}, velocity_setpoint_{};
-    float mit_velocity_reference_{}, mit_damping_a_per_rev_s_{};
+    float damping_reference_{}, damping_a_per_rev_s_{};
+    float cogging_gain_{}, cogging_delay_{};
     control::PositionProfile profile_{};
     std::int64_t calibration_start_{}, calibration_segment_start_{};
     float calibration_d_sum_{}, calibration_q_sum_{}, calibration_phase_sum_{};

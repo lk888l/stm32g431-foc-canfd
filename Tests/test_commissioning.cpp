@@ -1,8 +1,11 @@
 #include "roller/control/cogging.hpp"
 #include "roller/drive/controller.hpp"
 #include "roller/drivers/current_zero.hpp"
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 #define CHECK(x)                                                                                             \
     do {                                                                                                     \
@@ -135,6 +138,14 @@ static void velocity_estimator_tests() {
 static void zero_tests() {
     using drivers::CurrentZero;
     using drivers::ZeroReason;
+    // Exercise every ordering, including all possible locations of a
+    // cluster of up to four impulses in the nine-sample window.
+    std::array<std::uint16_t, 9> permutation{0, 1, 2, 3, 4, 5, 6, 7, 8};
+    do {
+        std::array<std::uint16_t, 8> history;
+        std::copy_n(permutation.begin(), history.size(), history.begin());
+        CHECK(drivers::zero_median9(history, permutation.back()) == 4);
+    } while (std::next_permutation(permutation.begin(), permutation.end()));
     CurrentZero good;
     for (unsigned n = 0; n < CurrentZero::window; ++n) {
         good.update({static_cast<std::uint16_t>(2048 + n % 3), 2050, 2044}, true);
@@ -155,6 +166,37 @@ static void zero_tests() {
     CHECK(isolated.means()[0] == 2044 && isolated.means()[1] == 2045);
     CHECK(recurrent.failed() && recurrent.reason() == ZeroReason::noise);
     CHECK(rail.failed() && rail.reason() == ZeroReason::range);
+    CurrentZero sparse, alternating, biased, drifting, frequent, broken, bad_supply;
+    for (unsigned block = 0; block < 3; ++block) {
+        for (unsigned i = 0; i < CurrentZero::window; ++i) {
+            // Correlated bursts on the simultaneous A/B pair. All frame
+            // medians stay within the physical range, but not a 32-code band.
+            const int disturbance = i % 128 / 2 == 5 ? 42 : (i % 128 / 2 == 11 ? -42 : 0);
+            const auto sample = static_cast<std::uint16_t>(2043 + disturbance);
+            const std::array<std::uint16_t, 3> values{sample, static_cast<std::uint16_t>(sample + 2), 2047};
+            sparse.update(values, true);
+            const int cluster = i % 128 < 5 ? 44 : (i % 128 >= 64 && i % 128 < 69 ? -44 : 0);
+            alternating.update({static_cast<std::uint16_t>(2045 + (i % 2 ? 0 : cluster)), 2046, 2047}, true);
+            // Reproducible one-sided pulses bias the raw zero by more than
+            // 1.5 codes despite passing the two-window agreement test.
+            biased.update({static_cast<std::uint16_t>(2044 + (i % 16 == 0 ? 40 : 0)), 2045, 2047}, true);
+            broken.update(values, true);
+            drifting.update({static_cast<std::uint16_t>(sample + 4 * block), 2044, 2047}, true);
+            frequent.update({static_cast<std::uint16_t>(2043 + (i % 4 == 0 ? 30 : 0) - (i % 4 == 2 ? 30 : 0)),
+                             2045, 2047},
+                            true);
+            bad_supply.update(values, true, std::numeric_limits<float>::quiet_NaN());
+        }
+        broken.update({}, false);
+        CHECK(sparse.valid() == (block > 0));
+        CHECK(alternating.valid() == (block > 0));
+    }
+    CHECK(sparse.span() == 84 && sparse.means()[0] == 2043 && sparse.means()[1] == 2045);
+    CHECK(alternating.span() == 88 && alternating.means()[0] == 2045);
+    for (const auto* z : {&drifting, &frequent, &broken, &biased}) {
+        CHECK(z->failed() && z->reason() == ZeroReason::noise);
+    }
+    CHECK(bad_supply.failed() && bad_supply.reason() == ZeroReason::range);
     // The actual board's observed stable high readings are not valid zeros.
     CurrentZero floating;
     for (unsigned n = 0; n < CurrentZero::window * 3; ++n) {
@@ -275,6 +317,7 @@ static void mit_damping_tests() {
     command.mode = Mode::mit;
     command.operational = true;
     command.cogging_enabled = false;
+    command.current_ekf_enabled = false;
     command.mit_kd = 0.08F;
     for (auto word : {6, 7, 15}) {
         command.controlword = static_cast<std::uint16_t>(word);
@@ -283,8 +326,9 @@ static void mit_damping_tests() {
             (void)controller.step(sample);
         }
     }
-    // One count per PWM tick, with a missing fifth sample. Feedback holds
-    // through the gap and then spans the complete 1 ms window on recovery.
+    // One count per PWM tick, with a missing fifth sample. The reported
+    // velocity still spans the gap. The damping path must attenuate the
+    // quantized onset and produce opposing torque between outer-loop ticks.
     float filtered = 0;
     float window_velocity = 0;
     for (int i = 1; i <= 10; ++i) {
@@ -298,8 +342,21 @@ static void mit_damping_tests() {
         CHECK(controller.step(sample).enable);
         const auto& t = controller.telemetry();
         CHECK(std::abs(t.velocity - filtered) < 0.00001F);
-        CHECK(std::abs(t.iq_target + command.mit_kd * window_velocity / config.torque_constant) < 0.00001F);
+        CHECK(t.iq_target < 0);
+        CHECK(-t.iq_target < command.mit_kd * window_velocity / config.torque_constant);
     }
+    // Ideal inner current servo and a constant external load. Once the
+    // observer has settled the requested DC damping must still be exact.
+    for (int i = 11; i <= 2000; ++i) {
+        sample.angle = static_cast<float>(i) * control::tau / control::encoder_cpr;
+        const float q = controller.telemetry().iq_target;
+        const auto sc = control::software_sincos(sample.angle * config.pole_pairs);
+        const float a = -q * sc.sine, b = q * sc.cosine * (0.5F * control::sqrt3);
+        sample.current = {a, -0.5F * a + b, -0.5F * a - b};
+        CHECK(controller.step(sample).enable);
+    }
+    const auto steady = -command.mit_kd / (Controller::dt * control::encoder_cpr * config.torque_constant);
+    CHECK(std::abs(controller.telemetry().iq_target - steady) < 0.001F);
 }
 
 static void wake_tests() {

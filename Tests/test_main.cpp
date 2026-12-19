@@ -165,6 +165,14 @@ static void queue_tests() {
         CHECK(v == i);
     }
     CHECK(!queue.pop(v));
+    CHECK(!queue.consume_latest([](auto) { CHECK(false); }));
+    for (unsigned i = 0; i < 300; ++i) {
+        CHECK(queue.push(i));
+        CHECK(queue.push(i + 1));
+        CHECK(queue.consume_latest([&](const auto& latest) { v = latest; }));
+        CHECK(v == i + 1);
+        CHECK(!queue.pop(v));
+    }
     std::thread producer([&] {
         for (std::uint32_t i = 0; i < 100000; ++i) {
             while (!queue.push(i)) {
@@ -936,12 +944,25 @@ static void protocol_boundary_tests() {
         CHECK(!f.process().current_ekf_enabled);
         CHECK(f.sdo(0x2100, 1, 0x23, 0x206E6F65).data[0] == 0x60);
         CHECK(f.process().current_ekf_enabled);
+        CHECK(f.process().encoder_table_enabled);
+        CHECK(f.sdo(0x2100, 1, 0x23, 0x66666F6C).data[0] == 0x60);
+        CHECK(!f.process().encoder_table_enabled);
+        CHECK(f.sdo(0x2100, 1, 0x23, 0x206E6F6C).data[0] == 0x60);
+        CHECK(f.process().encoder_table_enabled);
+        CHECK(f.process().harmonic_enabled);
+        CHECK(f.sdo(0x2100, 1, 0x23, 0x66666F68).data[0] == 0x60);
+        CHECK(!f.process().harmonic_enabled && f.process().encoder_table_enabled);
+        CHECK(f.sdo(0x2100, 1, 0x23, 0x206E6F68).data[0] == 0x60);
+        CHECK(f.process().harmonic_enabled);
         CHECK(f.sdo(0x2100, 1, 0x23, 0x696C6163).data[0] == 0x60);
         CHECK(f.process().calibration_request == 2);
         CHECK(!f.process().calibration_slow);
         f.telemetry.calibration = drive::Calibration::align;
         CHECK(f.sdo(0x2100, 1, 0x23, 0x696C6163).data[0] == 0x80);
         CHECK(f.sdo(0x2100, 1, 0x23, 0x206E6F65).data[0] == 0x80);
+        CHECK(f.sdo(0x2100, 1, 0x23, 0x66666F6C).data[0] == 0x80);
+        CHECK(f.sdo(0x2100, 1, 0x23, 0x66666F68).data[0] == 0x80);
+        CHECK(f.sdo(0x1010, 1, 0x23, 0x65766173).data[0] == 0x80);
     }
     {
         ProtocolFixture f;
@@ -1150,9 +1171,11 @@ static void legacy_settings_tests() {
         CHECK(OD_RAM.x6081_00 == 3 && OD_RAM.x6083_00 == 4 && OD_RAM.x6084_00 == 5 && OD_RAM.x6085_00 == 6);
         CHECK(OD_RAM.x6040_00 == 0 && OD_RAM.x6060_00 == 0 && OD_RAM.x60ff_00 == 0);
         CHECK(f.sdo(0x1010, 1, 0x23, 0x65766173).data[0] == 0x60);
-        protocol::SavedSettings saved;
-        CHECK(f.storage.read(std::as_writable_bytes(std::span{&saved, 1})));
-        CHECK(saved.version == 3 && saved.motor.calibrated == 0 && saved.motor.electrical_offset == 0);
+        protocol::SavedSettingsV4 record;
+        CHECK(f.storage.read(std::as_writable_bytes(std::span{&record, 1})));
+        const auto& saved = record.base;
+        CHECK(saved.version == 4 && saved.motor.calibrated == 0 && saved.motor.electrical_offset == 0);
+        CHECK(record.encoder.enabled == 0);
         CHECK(saved.dictionary.x2001_02 == 1000000 && saved.dictionary.x2001_03 == 5000000);
         CHECK(f.node.stop());
         protocol::Node rebooted{f.transport, f.channels, f.storage};
@@ -1187,9 +1210,91 @@ static void legacy_settings_tests() {
         CHECK(std::memcmp(&previous, &legacy, sizeof(legacy)) == 0);
     }
 }
+static void encoder_settings_tests() {
+    OD_reset_defaults();
+    protocol::SavedSettings old;
+    old.dictionary = OD_RAM;
+    old.dictionary.x6072_00 = 214;
+    old.motor = {3.12F, 0.23F, 1.4F, 11, 1, 1};
+    const auto v3 = std::as_bytes(std::span{&old, 1});
+    protocol::SavedSettingsV4 record;
+    const auto writable = std::as_writable_bytes(std::span{&record, 1});
+    {
+        ProtocolFixture f{v3};
+        CHECK(f.telemetry.config.calibrated && f.telemetry.config.electrical_offset == 3.12F);
+        CHECK(!f.node.encoder_table().enabled && OD_RAM.x6072_00 == 214);
+        CHECK(f.storage.data.size() == v3.size());
+        f.telemetry.samples = 5000;
+        (void)f.process();
+        CHECK(f.sdo(0x2100, 1, 0x23, 0x696C6163).data[0] == 0x60);
+        // The request is pending even before its first ISR acknowledgement.
+        CHECK(f.sdo(0x1010, 1, 0x23, 0x65766173).data[0] == 0x80);
+        f.telemetry.calibration_request = 1;
+        f.telemetry.calibration = drive::Calibration::sweep;
+        CHECK(f.sdo(0x1010, 1, 0x23, 0x65766173).data[0] == 0x80);
+        EncoderTable table;
+        table.enabled = 1;
+        table.correction_q6[0] = 240;
+        table.correction_q6[63] = -240;
+        CHECK(f.channels.encoder_tables.push(table));
+        f.telemetry.config.electrical_offset = 3.11F;
+        f.telemetry.calibration = drive::Calibration::complete;
+        CHECK(f.sdo(0x2100, 1, 0x23, 0x66666F6C).data[0] == 0x60);
+        CHECK(!f.process().encoder_table_enabled);
+        CHECK(f.sdo(0x1010, 1, 0x23, 0x65766173).data[0] == 0x60);
+        CHECK(f.storage.read(writable));
+        CHECK(record.base.version == 4 && record.base.motor.calibrated);
+        CHECK(record.encoder.enabled && record.encoder.correction_q6 == table.correction_q6);
+    }
+    {
+        ProtocolFixture f{writable};
+        CHECK(f.telemetry.config.electrical_offset == 3.11F && f.telemetry.config.calibrated);
+        CHECK(f.process().encoder_table_enabled && f.node.encoder_table().enabled);
+        CHECK(f.node.encoder_table().correction_q6 == record.encoder.correction_q6);
+        CHECK(OD_RAM.x6072_00 == 214 && OD_RAM.x6040_00 == 0);
+        CHECK(f.sdo(0x1011, 1, 0x23, 0x64616F6C).data[0] == 0x60);
+        protocol::SavedSettingsV4 defaults;
+        CHECK(f.storage.read(std::as_writable_bytes(std::span{&defaults, 1})));
+        CHECK(defaults.base.version == 4 && defaults.base.dictionary.x6072_00 == 1000);
+        CHECK(!defaults.encoder.enabled && !defaults.base.motor.calibrated);
+        CHECK(f.node.encoder_table().enabled && OD_RAM.x6072_00 == 214);
+    }
+    {
+        auto invalid = record;
+        invalid.encoder.correction_q6[2] = 32000;
+        ProtocolFixture f{std::as_bytes(std::span{&invalid, 1})};
+        CHECK(!f.telemetry.config.calibrated && !f.node.encoder_table().enabled);
+        CHECK(OD_RAM.x6072_00 == 214);
+    }
+    RamPages initial;
+    ParameterJournal journal{initial};
+    CHECK(journal.write(v3));
+    const auto operations = 4 + (writable.size() + 7) / 8;
+    for (std::size_t cut = 0; cut <= operations; ++cut) {
+        auto pages = initial;
+        pages.budget = static_cast<int>(cut);
+        ParameterJournal boot{pages};
+        const bool committed = boot.write(writable);
+        protocol::SavedSettingsV4 restored;
+        protocol::SavedSettings previous;
+        CHECK(boot.read_current(std::as_writable_bytes(std::span{&restored, 1})) == committed);
+        CHECK(boot.read_current(std::as_writable_bytes(std::span{&previous, 1})) != committed);
+        if (committed) {
+            CHECK(restored.encoder.correction_q6 == record.encoder.correction_q6);
+            // The first write used slot 1, the upgrade committed in slot 0.
+            pages.memory[0][16 + sizeof(previous)] ^= std::byte{1};
+            CHECK(boot.read_current(std::as_writable_bytes(std::span{&previous, 1})));
+        }
+        CHECK(std::memcmp(&previous, &old, sizeof(old)) == 0);
+    }
+    CHECK(journal.write(writable));
+    CHECK(journal.write(v3));
+    CHECK(!journal.read_current(writable)); // A downgrade saved a newer v3.
+}
 static void saved_settings_tests() {
     communication_settings_tests();
     legacy_settings_tests();
+    encoder_settings_tests();
     ProtocolFixture f;
     f.telemetry.config.calibrated = 1;
     f.telemetry.config.pole_pairs = 11;
@@ -1218,10 +1323,10 @@ static void adc_frame_tests() {
     // C apertures agree, the last is outside its low-side interval.
     ranks[0] = pack(4095, 2048);
     ranks[1] = pack(2043, 2048);
-    frame = drivers::decode_adc_frame(ranks, {3600, 0, 3300});
+    frame = drivers::decode_adc_frame(ranks, {3450, 0, 3450});
     CHECK(frame.current_mask == 7 && frame.current[0] == 2044 && frame.current[2] == 2041);
     ranks[1] = pack(2500, 2048);
-    frame = drivers::decode_adc_frame(ranks, {3600, 0, 3400});
+    frame = drivers::decode_adc_frame(ranks, {3450, 0, 3600});
     CHECK(frame.current_mask == 2); // A pair disagrees, only one C aperture remains.
     CHECK(drivers::phase_reading(1000, 4095, 4095, 0, 0).valid == false);
     CHECK(drivers::phase_reading(0, 2000, 4095, 0, 0).valid == false);
@@ -1318,7 +1423,8 @@ static void current_ekf_voltage_bias_tests() {
             const auto rotor = software_sincos(theta);
             const auto command = inverse_park({0.15F, 0.05F}, rotor.sine, rotor.cosine);
             const auto error = inverse_park({0.12F, -0.18F}, rotor.sine, rotor.cosine);
-            plant.alpha = decay * plant.alpha + (1 - decay) * (command.alpha + error.alpha) / motor_resistance;
+            plant.alpha =
+                decay * plant.alpha + (1 - decay) * (command.alpha + error.alpha) / motor_resistance;
             plant.beta = decay * plant.beta + (1 - decay) * (command.beta + error.beta) / motor_resistance;
             const Abc phase{plant.alpha, -0.5F * plant.alpha + 0.5F * sqrt3 * plant.beta,
                             -0.5F * plant.alpha - 0.5F * sqrt3 * plant.beta};
@@ -1333,10 +1439,14 @@ static void current_ekf_voltage_bias_tests() {
 }
 
 static void v2_regressions() {
-    CHECK(drivers::current_window_valid(3567, 0));
-    CHECK(!drivers::current_window_valid(3568, 0));
-    CHECK(drivers::current_window_valid(3715, 1));
-    CHECK(!drivers::current_window_valid(3716, 1));
+    CHECK(drivers::current_window_valid(3407, 0));
+    CHECK(!drivers::current_window_valid(3408, 0));
+    CHECK(drivers::current_window_valid(3555, 1));
+    CHECK(!drivers::current_window_valid(3556, 1));
+    CHECK(drivers::current_window_valid(3401, 5));
+    CHECK(!drivers::current_window_valid(3402, 5));
+    CHECK(drivers::current_window_valid(3549, 4));
+    CHECK(!drivers::current_window_valid(3550, 4));
     CHECK(!drivers::current_window_valid(4000, 0));
     CHECK(drivers::pwm_update_window(320, true, false));
     CHECK(!drivers::pwm_update_window(319, true, false));

@@ -55,14 +55,18 @@ void Controller::command(const ValidatedCommand& validated) noexcept {
         reset_loops();
     }
     command_ = value;
+    mit_counts_ = validated.mit_counts();
 }
 void Controller::reset_loops() noexcept {
     d_pi_.reset();
     q_pi_.reset();
     velocity_pi_.reset();
+    velocity_observer_.reset();
+    harmonic_.reset();
+    cogging_gain_ = 0;
     iq_target_ = 0;
     iq_feedback_ = 0;
-    mit_velocity_reference_ = mit_damping_a_per_rev_s_ = 0;
+    damping_reference_ = damping_a_per_rev_s_ = 0;
     velocity_setpoint_ = 0;
     profile_.hold(position_counts());
     setpoint_ack_ = false;
@@ -71,12 +75,13 @@ void Controller::reset_loops() noexcept {
 void Controller::outer_step(const Sample& s) noexcept {
     const bool resetting = (command_.controlword & 0x80) && !(previous_cw_ & 0x80);
     const bool inputs_ok =
-        s.encoder_ok && s.adc_ok && s.driver_ok && s.current_calibrated && !s.current_zero_failed &&
-        s.bus_voltage >= 4.5F && s.bus_voltage <= 35.0F && s.mcu_temperature < 125.0F &&
-        std::isfinite(s.current.a) && std::isfinite(s.current.b) && std::isfinite(s.current.c) &&
+        resetting && s.encoder_ok && s.adc_ok && s.driver_ok && s.current_calibrated &&
+        !s.current_zero_failed && s.bus_voltage >= 4.5F && s.bus_voltage <= 35.0F &&
+        s.mcu_temperature < 125.0F && std::isfinite(s.current.a) && std::isfinite(s.current.b) &&
+        std::isfinite(s.current.c) &&
         std::max({std::abs(s.current.a), std::abs(s.current.b), std::abs(s.current.c)}) < 0.1F &&
         command_.network_ok && command_age_ < 2000 && valid_config(config_);
-    if (resetting && inputs_ok) {
+    if (inputs_ok) {
         fault_ = Fault::none;
         reset_loops();
     }
@@ -99,9 +104,10 @@ void Controller::outer_step(const Sample& s) noexcept {
         previous_cw_ = command_.controlword;
         return;
     }
-    // Low-speed gain avoids the measured standstill limit cycle. Restore
-    // damping progressively during motion without resetting the integrator.
-    velocity_pi_.gains(0.03F + 0.03F * std::min(std::abs(velocity_setpoint_), 1.0F), 3.0F);
+    // Retain the position hold and quick-stop tuning independently.
+    if (next == State::quick_stop || is_position_mode(command_.mode)) {
+        velocity_pi_.gains(0.03F + 0.03F * std::min(std::abs(velocity_setpoint_), 1.0F), 3.0F);
+    }
     if (next == State::quick_stop) {
         velocity_setpoint_ = slew(velocity_setpoint_, 0, command_.quick_deceleration, 0.001F);
         iq_feedback_ = velocity_pi_.step((velocity_setpoint_ - telemetry_.velocity) * tau, 0.001F, max_i);
@@ -154,7 +160,7 @@ void Controller::outer_step(const Sample& s) noexcept {
             const auto desired = (command_.controlword & 0x100) ? 0.0F : command_.velocity;
             velocity_setpoint_ = velocity_ramp(velocity_setpoint_, desired, command_.acceleration,
                                                command_.deceleration, 0.001F);
-            iq_feedback_ = velocity_pi_.step((velocity_setpoint_ - telemetry_.velocity) * tau, 0.001F, max_i);
+            damping_reference_ = velocity_setpoint_;
             break;
         }
         case Mode::torque:
@@ -165,14 +171,16 @@ void Controller::outer_step(const Sample& s) noexcept {
                                  -max_i, max_i);
             break;
         case Mode::mit: {
-            const float error =
-                count_difference_turns(command_counts(command_.mit_position) - position_counts()) -
-                telemetry_.velocity * (dt * static_cast<float>(missed_angles_));
+            float error = 0;
+            if (command_.mit_kp > 0) {
+                error = count_difference_turns(mit_counts_ - position_counts()) -
+                        telemetry_.velocity * (dt * static_cast<float>(missed_angles_));
+            }
             const bool halt = (command_.controlword & 0x100) != 0;
             iq_feedback_ =
                 halt ? 0.0F : (command_.mit_torque + command_.mit_kp * error) / config_.torque_constant;
-            mit_velocity_reference_ = command_.mit_velocity;
-            mit_damping_a_per_rev_s_ = halt ? 0.0F : command_.mit_kd / config_.torque_constant;
+            damping_reference_ = command_.mit_velocity;
+            damping_a_per_rev_s_ = halt ? 0.0F : command_.mit_kd / config_.torque_constant;
             break;
         }
         case Mode::none:
@@ -181,23 +189,31 @@ void Controller::outer_step(const Sample& s) noexcept {
     }
     previous_cw_ = command_.controlword;
 }
-float Controller::cogging_feedforward(const Sample& s) const noexcept {
-    if (!command_.cogging_enabled || (command_.controlword & 0x100)) {
+float Controller::cogging_feedforward(const Sample& s) noexcept {
+    if (!cogging_matches_ || !command_.cogging_enabled || (command_.controlword & 0x100)) {
+        cogging_gain_ = 0;
         return 0;
     }
-    // This slow-scan map also contains encoder/friction residuals. A/B tests
-    // show useful compensation at <=1 rev/s but more ripple at >=6 rev/s.
-    const float gain = std::clamp((6.0F - std::abs(telemetry_.velocity)) * 0.2F, 0.0F, 1.0F);
-    if (gain == 0) {
+    // The implicit damper removes the known periodic load from its model.
+    // The measured 22nd and 48th orders still benefit at 4 to 8 rev/s in
+    // this mode. Keep the original taper in all other modes.
+    if (ticks_ % 20U == 13U) {
+        const bool damping = damping_a_per_rev_s_ > 0;
+        const float speed = std::abs(telemetry_.velocity);
+        cogging_gain_ = damping ? std::clamp((9.0F - speed) * 0.25F, 0.0F, 1.0F) * 1.06F
+                                : std::clamp((6.0F - speed) * 0.2F, 0.0F, 1.0F);
+        const auto advance = s.voltage_angle_delay + 1.0F / (tau * current_bandwidth);
+        const float fraction = damping ? std::clamp(1.5F - 0.25F * speed, 0.5F, 1.0F) : 1.0F;
+        cogging_delay_ = fraction * advance;
+    }
+    if (cogging_gain_ == 0) {
         return 0;
     }
     // Compensate PWM transport and the nominal current-loop time constant.
     // The lookup runs at 20 kHz so high spatial harmonics do not alias at the
     // 1 kHz motion-loop rate. This does not increase the total current limit.
-    const float lead =
-        dt * static_cast<float>(missed_angles_) + s.voltage_angle_delay + 1.0F / (tau * current_bandwidth);
-    return gain * cogging_current(last_angle_ + tracker_.velocity() * lead, config_.electrical_offset,
-                                  config_.pole_pairs, config_.direction);
+    const float lead = dt * static_cast<float>(missed_angles_) + cogging_delay_;
+    return cogging_gain_ * cogging_lookup(last_angle_ + tracker_.velocity() * lead);
 }
 Output Controller::calibration_step(const Sample& s) noexcept {
     // Pole pairs are known from the motor specification. Never replace 11 with
@@ -256,6 +272,7 @@ Output Controller::calibration_step(const Sample& s) noexcept {
     } else if (calibration_ == Calibration::align && calibration_tick_ >= 22000) {
         calibration_start_ = tracker_.counts();
         calibration_segment_start_ = calibration_start_;
+        sweep_.begin(static_cast<std::uint16_t>(calibration_start_ & (encoder_cpr - 1)));
         calibration_tick_ = 0;
         calibration_segments_ = 0;
         calibration_direction_ = 0;
@@ -269,6 +286,7 @@ Output Controller::calibration_step(const Sample& s) noexcept {
         const std::uint32_t sweep_ticks = calibration_slow_ ? 2000000U : 160000U;
         const std::uint32_t segment_ticks = calibration_slow_ ? 100000U : 10000U;
         const bool reverse = calibration_tick_ > sweep_ticks;
+        sweep_.sample(calibration_tick_, sweep_ticks, tracker_.counts() - calibration_start_);
         const float travel =
             static_cast<float>(config_.pole_pairs) * tau *
             static_cast<float>(reverse ? 2 * sweep_ticks - calibration_tick_ : calibration_tick_) /
@@ -305,23 +323,33 @@ Output Controller::calibration_step(const Sample& s) noexcept {
             calibration_tick_ = 0;
             theta = 0;
         }
+    } else if (calibration_ == Calibration::settle && calibration_tick_ % 10U == 3U &&
+               calibration_tick_ / 10U <= 3U * EncoderSweep::bins + 1U) {
+        if (!sweep_.fit(calibration_tick_ / 10U, calibration_direction_, config_.pole_pairs, trig_)) {
+            return fail_calibration(CalibrationReason::encoder_table);
+        }
     } else if (calibration_ == Calibration::settle && calibration_tick_ >= 10000) {
-        const float concentration = std::hypot(offset_sine_, offset_cosine_) /
+        const float concentration = std::sqrt(offset_sine_ * offset_sine_ + offset_cosine_ * offset_cosine_) /
                                     static_cast<float>(std::max<std::uint32_t>(1U, offset_count_));
         telemetry_.calibration_concentration = concentration;
         telemetry_.calibration_points = offset_count_;
         if (calibration_segments_ != (calibration_slow_ ? 40U : 32U)) {
             return fail_calibration(CalibrationReason::travel);
         }
-        if (concentration < 0.95F) {
+        if (!(concentration >= 0.95F)) {
             return fail_calibration(CalibrationReason::concentration);
         }
         if (std::abs(count_difference_turns(tracker_.counts() - calibration_start_) * tau) > 0.15F ||
             std::abs(tracker_.velocity()) > 0.1F) {
             return fail_calibration(CalibrationReason::return_position);
         }
+        if (!sweep_.table().enabled) {
+            return fail_calibration(CalibrationReason::encoder_table);
+        }
+        encoder_table_ = sweep_.table();
         config_.direction = calibration_direction_;
-        config_.electrical_offset = wrap(std::atan2(offset_sine_, offset_cosine_));
+        config_.electrical_offset = sweep_.offset(config_.direction, config_.pole_pairs);
+        cogging_matches_ = cogging_matches(config_.electrical_offset, config_.pole_pairs, config_.direction);
         config_.calibrated = 1;
         calibration_ = Calibration::complete;
         reset_loops();
@@ -360,9 +388,24 @@ Output Controller::step(const Sample& s) noexcept {
         trip(Fault::current_sense);
     }
     const float elapsed_angle = dt * static_cast<float>(missed_angles_ + 1U);
-    bool angle_ok = s.encoder_ok && tracker_.update(s.angle, elapsed_angle, s.encoder_counts);
+    const bool correcting = config_.calibrated && command_.encoder_table_enabled && encoder_table_.enabled;
+    if (correcting != correcting_) {
+        // Changing the reference while disabled must not create a speed impulse.
+        tracker_.reset_velocity();
+        correcting_ = correcting;
+    }
+    float correction = 0;
+    if (correcting && s.encoder_ok && s.angle >= 0 && s.angle < tau) {
+        const auto code = s.encoder_counts < encoder_cpr
+                              ? s.encoder_counts
+                              : static_cast<std::uint16_t>(s.angle * (encoder_cpr / tau) + 0.5F);
+        correction = encoder_table_.correction(code);
+    }
+    const bool angle_ok =
+        s.encoder_ok && tracker_.update(s.angle, elapsed_angle, s.encoder_counts, correction);
     if (angle_ok) {
         last_angle_ = s.angle;
+        position_correction_ = static_cast<std::int32_t>(correction + std::copysign(0.5F, correction));
         missed_angles_ = 0;
         angle_initialized_ = true;
     } else {
@@ -391,7 +434,7 @@ Output Controller::step(const Sample& s) noexcept {
     const float age = dt * static_cast<float>(missed_angles_);
     const float speed = tracker_.velocity();
     telemetry_.position = static_cast<float>(config_.direction) * tracker_.position_turns(speed * age);
-    telemetry_.velocity = static_cast<float>(config_.direction) * speed / tau;
+    telemetry_.velocity = static_cast<float>(config_.direction) * speed * (1.0F / tau);
     if (std::isfinite(s.bus_voltage)) {
         telemetry_.bus_voltage = s.bus_voltage;
     }
@@ -404,7 +447,7 @@ Output Controller::step(const Sample& s) noexcept {
         telemetry_.warnings |= current_prediction;
     }
     Dq currents{};
-    SinCos voltage_sc{};
+    SinCos current_sc{}, voltage_sc{};
     bool trig_ok = true;
     if (calibration_ == Calibration::align || calibration_ == Calibration::sweep ||
         calibration_ == Calibration::settle) {
@@ -415,12 +458,14 @@ Output Controller::step(const Sample& s) noexcept {
     } else {
         const float electrical_speed =
             static_cast<float>(config_.direction) * static_cast<float>(config_.pole_pairs) * speed;
-        const float base =
-            static_cast<float>(config_.direction) * static_cast<float>(config_.pole_pairs) * last_angle_ -
-            config_.electrical_offset;
+        const float base = static_cast<float>(config_.direction) * static_cast<float>(config_.pole_pairs) *
+                               tracker_.corrected_angle() -
+                           config_.electrical_offset;
         telemetry_.current_electrical_angle = wrap(base + electrical_speed * (age + s.current_angle_delay));
         const auto [sine, cosine] = trig_(telemetry_.current_electrical_angle);
-        voltage_sc = trig_(wrap(base + electrical_speed * (age + s.voltage_angle_delay)));
+        current_sc = {sine, cosine};
+        voltage_sc = advance_frame({sine, cosine}, telemetry_.current_electrical_angle,
+                                   electrical_speed * (s.voltage_angle_delay - s.current_angle_delay), trig_);
         trig_ok = std::isfinite(sine) && std::isfinite(cosine) && std::isfinite(voltage_sc.sine) &&
                   std::isfinite(voltage_sc.cosine);
         // Use the electrically identified phase-peak coefficient. The public
@@ -433,17 +478,18 @@ Output Controller::step(const Sample& s) noexcept {
         const auto voltage =
             s.applied_voltage_valid && applied_finite ? s.applied_voltage : clarke(telemetry_.phase_voltage);
         Abc estimated{};
-        if (command_.current_ekf_enabled && s.current_calibrated && s.power_ready && previous_output_.enable) {
+        if (command_.current_ekf_enabled && s.current_calibrated && s.power_ready &&
+            previous_output_.enable) {
             // ADC holds near the center of PWM. Two latched duty cycles
             // therefore contribute to the voltage between adjacent samples.
             auto interval_voltage = voltage;
             if (ekf_active_ && s.applied_voltage_valid && applied_finite) {
-                interval_voltage = {0.46F * previous_voltage_.alpha + 0.54F * voltage.alpha,
-                                    0.46F * previous_voltage_.beta + 0.54F * voltage.beta};
+                interval_voltage = {0.48F * previous_voltage_.alpha + 0.52F * voltage.alpha,
+                                    0.48F * previous_voltage_.beta + 0.52F * voltage.beta};
             }
             previous_voltage_ = voltage;
             estimated = current_ekf_.update(s.current, mask, interval_voltage, emf, dt,
-                                            trig_ok ? SinCos{sine, cosine} : SinCos{});
+                                            trig_ok ? SinCos{sine, cosine} : SinCos{}, s.apertures);
             ekf_active_ = true;
         } else {
             if (ekf_active_) {
@@ -454,7 +500,8 @@ Output Controller::step(const Sample& s) noexcept {
             estimated = observer_.update(finite ? s.current : Abc{}, mask, voltage, emf, dt);
         }
         telemetry_.phase_current = estimated;
-        currents = trig_ok ? park(clarke(estimated), sine, cosine) : Dq{};
+        const auto ab = ekf_active_ ? current_ekf_.estimate() : clarke(estimated);
+        currents = trig_ok ? park(ab, sine, cosine) : Dq{};
         telemetry_.id = currents.d;
         telemetry_.iq = currents.q;
     }
@@ -474,6 +521,7 @@ Output Controller::step(const Sample& s) noexcept {
     }
     if (command_.calibration_request != calibration_seen_) {
         calibration_seen_ = command_.calibration_request;
+        telemetry_.calibration_request = calibration_seen_;
         if (state_.state() == State::disabled && command_.calibration_permitted && !command_.operational &&
             fault_ == Fault::none && s.current_calibrated && angle_ok && finite) {
             calibration_ = Calibration::align;
@@ -514,19 +562,35 @@ Output Controller::step(const Sample& s) noexcept {
         }
     } else if (state_.state() == State::enabled || state_.state() == State::quick_stop) {
         const auto max_i = config_.current_limit * static_cast<float>(command_.max_torque) / 1000.0F;
-        float feedback = iq_feedback_;
-        if (state_.state() == State::enabled && command_.mode == Mode::mit) {
-            // MIT damping uses the 1 ms encoder window before the telemetry low-pass.
-            const float damping_velocity =
-                static_cast<float>(config_.direction) * tracker_.window_velocity() / tau;
-            feedback =
-                std::clamp(feedback + mit_damping_a_per_rev_s_ * (mit_velocity_reference_ - damping_velocity),
-                           -max_i, max_i);
+        // The proportional part runs at 20 kHz. Offset the 1 kHz integral
+        // from both the motion tick and the telemetry publication. This
+        // also prevents integrating throughout the power-stage wake time.
+        if (ticks_ % 20 == 4 && command_.mode == Mode::velocity && state_.state() == State::enabled) {
+            const float magnitude = std::abs(velocity_setpoint_);
+            const float weight = std::clamp(std::min(magnitude, (12.0F - magnitude) / 6.0F), 0.0F, 1.0F);
+            damping_a_per_rev_s_ = 0.65F + 1.5F * weight;
+            const float error = velocity_setpoint_ - telemetry_.velocity;
+            if (s.power_ready && angle_ok && (std::abs(iq_target_) < max_i || iq_target_ * error < 0)) {
+                iq_feedback_ += 0.045F * damping_a_per_rev_s_ * error;
+            }
+            iq_feedback_ = std::clamp(iq_feedback_, -max_i, max_i);
         }
+        float feedback = iq_feedback_;
         const float compensation = cogging_feedforward(s);
+        if (state_.state() == State::enabled &&
+            (command_.mode == Mode::mit || command_.mode == Mode::velocity)) {
+            if (damping_a_per_rev_s_ > 0 && s.power_ready && finite && trig_ok) {
+                const float measured =
+                    static_cast<float>(config_.direction) * tracker_.window_velocity() * (1.0F / tau);
+                velocity_observer_.update(measured, currents.q - compensation, angle_ok);
+                feedback = velocity_observer_.damping(feedback, damping_reference_, damping_a_per_rev_s_);
+            } else {
+                velocity_observer_.reset();
+            }
+            feedback = std::clamp(feedback, -max_i, max_i);
+        }
         iq_target_ = std::clamp(feedback + compensation, -max_i, max_i);
-        if (ticks_ % 20 == 0 && (is_position_mode(command_.mode) || command_.mode == Mode::velocity ||
-                                 state_.state() == State::quick_stop)) {
+        if (ticks_ % 20 == 0 && (is_position_mode(command_.mode) || state_.state() == State::quick_stop)) {
             velocity_pi_.track(iq_target_ - compensation, iq_feedback_);
         }
         if (!s.power_ready) {
@@ -538,9 +602,16 @@ Output Controller::step(const Sample& s) noexcept {
         } else if (!trig_ok || !finite) {
             output = previous_output_; // Freeze PI state as well as the last applied duty.
         } else {
-            const auto limit = std::max(0.0F, telemetry_.bus_voltage) / sqrt3;
-            const Dq requested{d_pi_.step(-currents.d, dt, limit),
-                               q_pi_.step(iq_target_ - currents.q, dt, limit)};
+            const auto limit = std::max(0.0F, telemetry_.bus_voltage) * (1.0F / sqrt3);
+            const Dq error{-currents.d, iq_target_ - currents.q};
+            Dq requested{d_pi_.step(error.d, dt, limit), q_pi_.step(error.q, dt, limit)};
+            if (ticks_ % 20U == 11U) {
+                harmonic_.schedule(command_.harmonic_enabled ? telemetry_.velocity * config_.pole_pairs : 0);
+            }
+            const auto ripple =
+                harmonic_.step(current_sc, error, requested, limit, angle_ok && mask == 7, ticks_ % 4U == 2U);
+            requested.d += ripple.d;
+            requested.q += ripple.q;
             const auto applied = limit_vector(requested, limit);
             d_pi_.track(applied.d, requested.d);
             q_pi_.track(applied.q, requested.q);

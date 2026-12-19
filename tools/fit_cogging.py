@@ -26,6 +26,16 @@ def fit(rows):
     p = np.array([r["position"] % 1 for r in selected])
     forward = np.array([r["calibration_ticks"] <= 2000000 for r in selected])
     delta = np.array([r["calibration_angle"] - r["position"] * 2 * np.pi * poles + offset for r in selected])
+    if "encoder_table_q6" in end:
+        table = np.asarray(end["encoder_table_q6"], dtype=float)
+        if (table.shape != (64,) or not np.isfinite(table).all() or abs(table.mean()) > 64 or
+                abs(table).max() * poles > 64*16384/(2*np.pi) or
+                abs(table - np.roll(table, 1)).max() > 256*64//5):
+            raise ValueError("Invalid encoder table in calibration report")
+        # The field sweep always records raw position. Correct the angle for
+        # the Park rotation only, leaving the torque map indexed by raw code.
+        correction = np.interp(p * direction * 64, np.arange(64), table, period=64)
+        delta -= direction * correction * (2*np.pi*poles / (64*16384))
     current = np.array([r["id"] for r in selected]) * np.sin(delta) + np.array([r["iq"] for r in selected]) * np.cos(delta)
     harmonics = np.array(list(range(1, 97)) + [110, 132, 176, 220, 264])
     phase = 2 * np.pi * p[:, None] * harmonics

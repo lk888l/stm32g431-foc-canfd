@@ -45,9 +45,10 @@ if(CMAKE_EXE_LINKER_FLAGS MATCHES "nano.specs")
 endif()
 # The 20 kHz path must meet the same deadline in Debug and Release. Keep
 # symbols and IEEE finite checks; optimize only the controller and ISR sources.
-target_compile_options(roller_domain PRIVATE -O2)
+target_compile_options(roller_domain PRIVATE -O3 -fno-math-errno)
 set_source_files_properties(Application/src/application.cpp Platform/STM32/board.cpp Platform/STM32/cordic_math.cpp
-    Platform/STM32/ssi_dma.cpp Platform/STM32/pwm.cpp Platform/STM32/bench.cpp PROPERTIES COMPILE_OPTIONS -O2)
+    Platform/STM32/ssi_dma.cpp Platform/STM32/pwm.cpp Platform/STM32/bench.cpp Core/Src/stm32g4xx_it.c
+    PROPERTIES COMPILE_OPTIONS "-O3;-fno-math-errno")
 # CubeMX owns this entire subdirectory. No generated build file is hand patched.
 add_subdirectory(cmake/stm32cubemx)
 set(FREERTOS_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/FreeRTOS-Kernel)

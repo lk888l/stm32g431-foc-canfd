@@ -6,6 +6,6 @@ namespace roller::drivers {
 inline constexpr float bus_divider = 11.0F;
 inline constexpr float current_volts_per_amp = 0.15F;
 constexpr float bus_voltage(std::uint16_t raw, float vdda) noexcept {
-    return static_cast<float>(raw) * vdda / 4095.0F * bus_divider;
+    return static_cast<float>(raw) * vdda * (bus_divider / 4095.0F);
 }
 } // namespace roller::drivers

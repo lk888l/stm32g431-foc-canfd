@@ -1,5 +1,6 @@
 #include "bench.hpp"
 #include "board.hpp"
+#include "low_speed_trace.hpp"
 #include "main.h"
 #include <cstring>
 
@@ -60,6 +61,17 @@ struct TableSample {
     std::array<std::int16_t, control::EncoderTable::size> correction;
     std::uint32_t enabled;
 };
+// Reuse the trace RAM. The host reads the last completed half while the
+// following one is written, checking the publication counter before/after.
+struct SweepSample {
+    float id, iq;
+    std::uint16_t raw, point;
+};
+struct SpeedSample {
+    float velocity;
+    std::uint16_t raw;
+    std::int16_t id, iq, target;
+};
 struct Peak {
     std::uint32_t frames, samples;
     float squared_sum, squared_peak, id, iq, iq_target, raw_a, raw_b, raw_c, electrical_angle, bus;
@@ -74,7 +86,10 @@ union TraceBuffer {
     EncoderSample encoder[512];
     RankSample adc[96];
     TableSample table;
+    SweepSample sweep[250];
+    SpeedSample speed[256];
 };
+static_assert(sizeof(SweepSample) == 12 && sizeof(SpeedSample) == 12);
 static_assert(sizeof(TraceSample) == 28 && sizeof(MotionSample) == 4 && sizeof(Peak) == 56);
 static_assert(sizeof(CurrentSample) == 32 && sizeof(EncoderSample) == 6 && sizeof(TraceBuffer) == 3072);
 static_assert(sizeof(TableSample) == 132);
@@ -86,8 +101,13 @@ roller::bench::Response roller_bench_tx;
 roller::bench::Snapshot roller_bench_state;
 volatile std::uint32_t roller_bench_request{1};
 volatile std::uint32_t roller_bench_guard{};
+volatile std::uint32_t roller_calibration_guard{};
 volatile std::uint32_t roller_trace_request{}, roller_trace_ack{}, roller_trace_count{};
 volatile std::uint32_t roller_trace_kind{}, roller_trace_first{}, roller_trace_last{};
+volatile std::uint32_t roller_stream_generation{};
+volatile float roller_stream_position{};
+volatile std::int32_t roller_speed_request{}, roller_speed_ack{};
+roller::bench::SpeedSummary roller_speed_summary;
 std::int64_t roller_trace_origin{};
 roller::bench::TraceBuffer roller_trace_data;
 volatile std::uint32_t roller_zero_frames{};
@@ -108,11 +128,27 @@ void record_zero(unsigned index, const std::array<std::uint16_t, 3>& raw) noexce
 void trace(const drive::Controller& controller, const drive::Command& command, const drive::Sample& s,
            const std::array<std::uint16_t, 3>& duty, const drivers::AdcRanks& ranks) noexcept {
     static std::uint32_t generation{}, kind{};
+    const auto& t = controller.telemetry();
+    if (t.samples % 20U == 17U) {
+        static SpeedMonitor speed;
+        const auto threshold = std::clamp(static_cast<int>(roller_speed_request), -16, 16);
+        if (threshold != roller_speed_ack) {
+            if (threshold) {
+                speed.start(threshold);
+            } else {
+                roller_speed_summary = speed.summary;
+            }
+            __DMB();
+            roller_speed_ack = threshold;
+        }
+        if (threshold) {
+            speed.push((t.warnings & drive::encoder_prediction) ? 16384U : s.encoder_counts);
+        }
+    }
     const auto requested = roller_trace_request;
     if (requested == roller_trace_ack) {
         return;
     }
-    const auto& t = controller.telemetry();
     if (requested != generation) {
         // The 1 kHz motion tick and telemetry copy are on phases 0/1.
         // Start a new full-rate capture on a lighter phase. This only
@@ -123,6 +159,8 @@ void trace(const drive::Controller& controller, const drive::Command& command, c
         generation = requested;
         kind = roller_trace_kind;
         roller_trace_count = 0;
+        __DMB();
+        roller_stream_generation = generation;
         if (kind == 2) {
             // Initialize only counters here; the first frame fills each populated peak.
             for (unsigned i = 0; i < 8; ++i) {
@@ -130,6 +168,30 @@ void trace(const drive::Controller& controller, const drive::Command& command, c
                 roller_trace_data.peaks[i].squared_sum = 0;
             }
         }
+    }
+    if (kind == 9) {
+        // Same 8000 midpoint samples per direction as EncoderSweep. Publish
+        // one full angular bin every 1.5625 s, including the reverse sweep.
+        if (t.calibration != drive::Calibration::sweep || !command.calibration_slow ||
+            t.calibration_ticks % 250U != 125U) {
+            return;
+        }
+        const auto point = t.calibration_ticks / 250U;
+        if (point >= 16000U) {
+            return;
+        }
+        const bool valid = s.adc_ok && s.current_mask == 7 && s.encoder_ok;
+        roller_trace_data.sweep[point % 250U] = {
+            t.id, t.iq, static_cast<std::uint16_t>(valid ? s.encoder_counts : 16384U),
+            static_cast<std::uint16_t>(point)};
+        if ((point + 1U) % 125U == 0U) {
+            __DMB();
+            roller_trace_count = point + 1U;
+            if (point + 1U == 16000U) {
+                roller_trace_ack = generation;
+            }
+        }
+        return;
     }
     if (kind != 2 && kind != 3 && kind != 6 && kind != 7 && t.samples % 20U != 5U) {
         return;
@@ -182,6 +244,17 @@ void trace(const drive::Controller& controller, const drive::Command& command, c
                                              t.iq_target,
                                              static_cast<std::uint16_t>(s.adc_ok ? s.current_mask : 0),
                                              s.encoder_counts};
+    } else if (kind == 10) {
+        // Freeze a whole window for slower SWD adapters. The 0.1 mA
+        // representation is only used for low-current bench diagnostics.
+        length = 256;
+        const auto current = [](float amps) {
+            return static_cast<std::int16_t>(std::clamp(amps * 10000.0F, -32767.0F, 32767.0F));
+        };
+        const auto raw = (t.warnings & drive::encoder_prediction) ? 16384U : s.encoder_counts;
+        roller_trace_data.speed[index] = {t.velocity, static_cast<std::uint16_t>(raw), current(t.id),
+                                          current(t.iq), current(t.iq_target)};
+        roller_stream_position = t.position;
     } else if (kind == 8) {
         length = 1;
         const auto& table = controller.encoder_table();
@@ -231,19 +304,25 @@ RollerCanTransport transport() noexcept {
             [](void*) {}};
 }
 bool receive(RollerCanFrame& frame) noexcept {
-    // An attended SWD client opts in before NMT Start. Stop also works when
-    // the adapter is unplugged and the host cannot deliver its final frame.
+    // Calibration must stay Pre-operational. Only a fresh snapshot request
+    // renews its lease. A passive reader cannot renew the motion guard.
     static bool guarded{};
-    static std::uint32_t last_write_ms{};
+    static std::uint32_t last_write_ms{}, last_snapshot{};
     auto& input = roller_bench_rx;
     const auto seq = input.sequence;
-    if (guarded && HAL_GetTick() - last_write_ms >= 600U) {
+    if ((guarded || roller_calibration_guard) && HAL_GetTick() - last_write_ms >= 600U) {
         guarded = false;
+        roller_bench_guard = 0;
+        roller_calibration_guard = 0;
         input.accepted = seq;
         frame = {};
         frame.size = 2;
         frame.data[0] = 2; // Broadcast NMT Stop through the normal inhibit path.
         return true;
+    }
+    if (roller_calibration_guard && last_snapshot != roller_bench_request) {
+        last_snapshot = roller_bench_request;
+        last_write_ms = HAL_GetTick();
     }
     if (seq == input.accepted) {
         return false;
@@ -265,6 +344,8 @@ bool receive(RollerCanFrame& frame) noexcept {
     frame.synchronous = false;
     if (id == 0 && length == 2) {
         guarded = frame.data[0] == 1 && roller_bench_guard == 1;
+        roller_calibration_guard = frame.data[0] == 128 && roller_bench_guard == 2;
+        last_snapshot = roller_bench_request;
         last_write_ms = HAL_GetTick();
     } else if (guarded && (id & 0x780U) == 0x600U && length == 8 && (frame.data[0] >> 5) == 1) {
         last_write_ms = HAL_GetTick(); // SDO downloads renew the attended session.

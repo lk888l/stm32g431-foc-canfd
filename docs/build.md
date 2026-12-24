@@ -29,6 +29,8 @@ python tools/stlink_bench.py --elf build/Bringup/canopen_foc.elf inspect
 
 Bench 的 Python 运动工具在 NMT Start 前开启 600 ms 超时停机。台架停止发送 SDO 下载时，板端通过 NMT Stop 关桥。只读快照不续期。物理 CAN 的通信超时策略见架构文档。连续轨迹和 PWM 峰值记录的用法见[第三轮台架记录](motor-response.md)。
 
+校准期间保持 Pre-operational。新版 Bench 的 `stlink_bench.py calibrate` 和 `precision_calibration.py run` 单独启用 600 ms 校准超时，主机需要持续请求新快照。若调试连接停顿，板端中止校准并关桥。重新连接后先检查故障、校准状态和桥输出，复位可重新载入已保存的参数。多轮校准工具只更新 RAM，不会自动保存。
+
 ## CubeMX 状态
 
 工程保留 CubeMX **6.17.0 / STM32CubeG4 V1.6.3** 配置。2026-11-16 本机配置路径中的 6.17.0 不存在，实际安装可找到的版本为 6.16.1；**本轮未宣称已验证 CubeMX 重生成**，没有通过降低 `.ioc` 版本绕过检查。
@@ -48,6 +50,6 @@ ADC1/ADC2 的七个同步 rank 依次采样 A/B 三次、C/母线三次、NTC/�
 
 Host 覆盖 MT6701 全部 18 位负载 CRC 和单比特翻转、完整 SVPWM 圆周、重建/预测、速度换向、校准失步、非有限值故障复位、NMT 同批状态边界、CAN-FD 和 Flash 掉电日志。硬件 Bringup 覆盖静止编码器、ADC 母线、内部 CAN 回环、协议只读访问。
 
-2026-11-17 的 [首轮记录](motor-commissioning.md) 与 [第二轮性能记录](motor-performance.md) 保留旧版测试条件。当前控制器、台架命令、实体 CAN0、板载计时及局限见 [MIT 与采样验证](mit-observer-can0.md)。真实 R/L/Kt、示波器采样建立时间、带载阶跃与满电压带载工况仍需单独确认。
+2026-11-17 的 [首轮记录](motor-commissioning.md) 与 [第二轮性能记录](motor-performance.md) 保留旧版测试条件。观测器及板载计时见 [MIT 与采样验证](mit-observer-can0.md)。多轮校准、整圈低速对照、实体 CAN0 验证及局限见 [4015 低速台架记录](low-speed-4015.md)。真实 R/L/Kt、示波器采样建立时间、带载阶跃与满电压带载工况仍需单独确认。
 
-周期表拟合工具 `fit_cogging.py`、`fit_cogging_residual.py` 和 `motor_response.py spectrum` 的频谱计算需要 NumPy。固件构建和基础 SWD 控制使用 Python 标准库。运行测试时请检查 NumPy 相关用例是否被跳过。
+表格拟合工具 `fit_cogging.py`、`fit_cogging_residual.py`，校准和测量工具 `precision_calibration.py`、`low_speed.py`、`low_speed_report.py` 以及 `motor_response.py spectrum` 依赖 NumPy。固件构建和基础 SWD 控制使用 Python 标准库。运行 `python -m unittest discover -s tools` 时请检查 NumPy 相关用例是否被跳过。

@@ -111,6 +111,13 @@ def main():
             "roller_bench_tx",
             "roller_bench_state",
             "roller_bench_request",
+            "roller_bench_guard",
+            "roller_calibration_guard",
+            "roller_stream_generation",
+            "roller_stream_position",
+            "roller_speed_request",
+            "roller_speed_ack",
+            "roller_speed_summary",
         }
         require(
             (

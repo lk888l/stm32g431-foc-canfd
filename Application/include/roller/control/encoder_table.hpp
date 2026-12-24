@@ -53,15 +53,20 @@ class EncoderSweep {
         count_ = 0;
         mean_ = 0;
         // SinCos{} is the identity rotation, not a zero Fourier coefficient.
-        asymmetric_.fill({0, 0});
-        common_.fill({0, 0});
+        for (auto& direction : projection_) {
+            for (auto& sweep : direction) {
+                sweep.fill({0, 0});
+            }
+        }
         table_.enabled = 0;
     }
 
-    void sample(std::uint32_t tick, std::uint32_t duration, std::int64_t movement) noexcept {
+    void sample(std::uint32_t tick, std::uint32_t duration, std::int64_t movement,
+                Trigonometry trig = software_sincos) noexcept {
         // Sample at the same interior grid points in both directions. An
         // invalid length must not divide by zero or index past the last bin.
-        if (duration < 2 * points || duration % (2 * points) || tick == 0 || tick - 1U >= 2U * duration) {
+        if (!trig || duration < 2 * points || duration % (2 * points) || tick == 0 ||
+            tick - 1U >= 2U * duration) {
             return;
         }
         const bool reverse = tick > duration;
@@ -77,8 +82,21 @@ class EncoderSweep {
         }
         // A slipping rotor fails the travel and residual checks. Bound even
         // rejected data before accumulating it in a signed 32-bit bin.
-        sum +=
+        const auto bounded =
             static_cast<std::int32_t>(std::clamp<std::int64_t>(movement, -2 * encoder_cpr, 2 * encoder_cpr));
+        sum += bounded;
+        // Use all midpoints for the projection. Averaging into 64 bins first
+        // aliases the 66th mechanical order into the second. Direction is
+        // unknown during the first segment, so evaluate both possible ramps.
+        const float x = (static_cast<float>(point) + 0.5F) * (1.0F / points);
+        const float travel = x * encoder_cpr;
+        const auto base = trig(x * tau);
+        auto wave = base;
+        for (unsigned h = 0; h < harmonics; ++h) {
+            add(projection_[0][reverse][h], wave, static_cast<float>(bounded) - travel);
+            add(projection_[1][reverse][h], wave, static_cast<float>(bounded) + travel);
+            wave = next(wave, base);
+        }
         ++count_;
     }
 
@@ -96,23 +114,23 @@ class EncoderSweep {
             mean_ += residual(job, sign) * (1.0F / bins);
         } else if (job < 2 * bins) {
             const auto i = job - bins;
-            const float coordinate = origin_ + mean_ + sign * (static_cast<float>(i) + 0.5F) * pitch;
             const float average = residual(i, sign) - mean_;
-            const float difference = static_cast<float>(sums_[0][i] - sums_[1][i]) * (0.5F / per_bin);
             if (std::abs(average) * rad * static_cast<float>(poles) > 1.0F) {
                 return false;
             }
-            const auto base = trig(wrap(coordinate * rad));
-            auto wave = base;
-            for (unsigned h = 0; h < harmonics; ++h) {
-                add(common_[h], wave, average);
-                add(asymmetric_[h], wave, difference);
-                wave = next(wave, base);
-            }
         } else if (job == 2 * bins) {
+            // Rotate the field-grid coefficients to raw sensor coordinates.
+            // The reverse direction conjugates the grid before that rotation.
+            const auto base = trig(wrap((origin_ + mean_) * rad));
+            auto wave = base;
+            const auto& projection = projection_[direction < 0];
             float energy = 0;
-            for (const auto& a : asymmetric_) {
-                energy += a.sine * a.sine + a.cosine * a.cosine;
+            for (unsigned h = 0; h < harmonics; ++h) {
+                const auto f = projection[0][h], r = projection[1][h];
+                common_[h] = next({sign * (f.sine + r.sine), f.cosine + r.cosine}, wave);
+                const float ds = f.sine - r.sine, dc = f.cosine - r.cosine;
+                energy += ds * ds + dc * dc;
+                wave = next(wave, base);
             }
             const float to_electrical = rad * static_cast<float>(poles);
             if (!(0.5F * energy * to_electrical * to_electrical < 0.06F * 0.06F)) {
@@ -157,8 +175,9 @@ class EncoderSweep {
         return {a.sine * b.cosine + a.cosine * b.sine, a.cosine * b.cosine - a.sine * b.sine};
     }
     static void add(SinCos& accumulator, SinCos wave, float value) noexcept {
-        accumulator.sine += (2.0F / bins) * value * wave.sine;
-        accumulator.cosine += (2.0F / bins) * value * wave.cosine;
+        // Each direction contributes half of the two-sided coefficient.
+        accumulator.sine += (1.0F / points) * value * wave.sine;
+        accumulator.cosine += (1.0F / points) * value * wave.cosine;
     }
     float evaluate(SinCos base) const noexcept {
         auto wave = base;
@@ -171,7 +190,9 @@ class EncoderSweep {
     }
 
     std::array<std::array<std::int32_t, bins>, 2> sums_{};
-    std::array<SinCos, harmonics> common_{}, asymmetric_{};
+    using Projection = std::array<SinCos, harmonics>;
+    std::array<std::array<Projection, 2>, 2> projection_{};
+    Projection common_{};
     EncoderTable table_{};
     float origin_{}, mean_{};
     unsigned count_{};

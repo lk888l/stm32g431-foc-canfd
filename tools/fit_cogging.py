@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from cogging_model import profile_lines, validate_table
 
 
 def fit(rows):
@@ -18,6 +19,8 @@ def fit(rows):
         raise ValueError("A successfully completed slow calibration is required")
     end = rows[-1]
     poles, direction, offset = end["pole_pairs"], end["direction"], end["offset"]
+    if not 1 <= poles <= 32 or direction not in (-1, 1) or not np.isfinite(offset):
+        raise ValueError("Invalid motor or encoder calibration")
     selected = [r for r in rows if r["calibration"] == 2 and not r["warnings"] & 3 and
                 4000 < r["calibration_ticks"] < 3996000 and
                 abs(r["calibration_ticks"] - 2000000) > 4000]
@@ -27,16 +30,14 @@ def fit(rows):
     forward = np.array([r["calibration_ticks"] <= 2000000 for r in selected])
     delta = np.array([r["calibration_angle"] - r["position"] * 2 * np.pi * poles + offset for r in selected])
     if "encoder_table_q6" in end:
-        table = np.asarray(end["encoder_table_q6"], dtype=float)
-        if (table.shape != (64,) or not np.isfinite(table).all() or abs(table.mean()) > 64 or
-                abs(table).max() * poles > 64*16384/(2*np.pi) or
-                abs(table - np.roll(table, 1)).max() > 256*64//5):
-            raise ValueError("Invalid encoder table in calibration report")
+        table = validate_table(end["encoder_table_q6"], poles)
         # The field sweep always records raw position. Correct the angle for
         # the Park rotation only, leaving the torque map indexed by raw code.
         correction = np.interp(p * direction * 64, np.arange(64), table, period=64)
         delta -= direction * correction * (2*np.pi*poles / (64*16384))
     current = np.array([r["id"] for r in selected]) * np.sin(delta) + np.array([r["iq"] for r in selected]) * np.cos(delta)
+    if not np.isfinite([p, current]).all():
+        raise ValueError("Nonfinite position or current in scan")
     harmonics = np.array(list(range(1, 97)) + [110, 132, 176, 220, 264])
     phase = 2 * np.pi * p[:, None] * harmonics
     basis = np.column_stack((np.sin(phase), np.cos(phase)))
@@ -72,30 +73,71 @@ def fit(rows):
     return table, summary
 
 
+def repeated_fit(paths):
+    """Average independently fitted, zero-mean maps on the same raw-code grid."""
+    hashes, maps, fits = [], [], []
+    sweeps = set()
+    for path in paths:
+        data = path.read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        rows = json.loads(data)
+        # Exclude metadata such as capture time and the final status sample.
+        points = [(r["calibration_ticks"], r["position"], r["calibration_angle"], r["id"], r["iq"])
+                  for r in rows if r["calibration"] == 2]
+        fingerprint = hashlib.sha256(np.asarray(points, dtype="<f8").tobytes()).digest()
+        if fingerprint in sweeps:
+            raise ValueError("Repeated scan must be a separate run")
+        sweeps.add(fingerprint)
+        table, info = fit(rows)
+        if fits and (info["pole_pairs"] != fits[0]["pole_pairs"] or info["direction"] != fits[0]["direction"]
+                     or abs(np.angle(np.exp(1j*(info["electrical_offset"]-fits[0]["electrical_offset"])))) > .01):
+            raise ValueError("Direction, pole pairs or calibration offset mismatch")
+        hashes.append(sha)
+        maps.append(table)
+        fits.append(info)
+    if len(maps) == 1:
+        return maps[0], fits[0], hashes
+    mean = np.mean(maps, axis=0)
+    spread = [float(np.std(x-mean)) for x in maps]
+    if max(spread) > .005:
+        raise ValueError("Non-repeatable scan maps (more than 5 mA RMS from mean)")
+    info = dict(pole_pairs=fits[0]["pole_pairs"], direction=fits[0]["direction"],
+                electrical_offset=float(np.angle(np.mean(np.exp(1j*np.array(
+                    [x["electrical_offset"] for x in fits])))) % (2*np.pi)),
+                map_rms_a=float(np.std(mean)), map_peak_a=float(np.max(np.abs(mean))),
+                friction_a=float(np.mean([x["friction_a"] for x in fits])),
+                pass_rms_from_mean_a=spread, passes=fits)
+    return mean, info, hashes
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scan", type=Path)
+    parser.add_argument("--repeat", action="append", type=Path, default=[],
+                        help="Additional independent slow scan on the same mounting (repeatable)")
     parser.add_argument("--header", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--gain", type=float, default=0.8)
     args = parser.parse_args(argv)
     if not 0 <= args.gain <= 1:
         parser.error("gain must be 0..1")
-    table, summary = fit(json.loads(args.scan.read_text(encoding="utf8")))
+    table, summary, hashes = repeated_fit([args.scan, *args.repeat])
     values = np.rint(table * 10000).astype(int)
-    sha = hashlib.sha256(args.scan.read_bytes()).hexdigest()
     lines = ["#pragma once", "#include <array>", "#include <cstdint>", "namespace roller::control::cogging {",
-             f"// Motor/encoder-specific slow scan SHA256: {sha}",
+             *(f"// Motor/encoder-specific slow scan SHA256: {sha}" for sha in hashes),
              f"inline constexpr float reference_offset = {summary['electrical_offset']:.9f}F;",
              f"inline constexpr unsigned pole_pairs = {summary['pole_pairs']};",
              f"inline constexpr int direction = {summary['direction']};",
              f"inline constexpr float gain = {args.gain:.6f}F;",
+             *profile_lines({}),
              "inline constexpr std::array<std::int16_t, 1024> current_100ua{{"]
     lines += ["    " + ", ".join(str(v) for v in values[i:i + 16]) + "," for i in range(0, 1024, 16)]
     lines += ["}};", "} // namespace roller::control::cogging", ""]
     args.header.parent.mkdir(parents=True, exist_ok=True)
-    args.header.write_text("\n".join(lines), encoding="utf8")
-    summary.update(scan_sha256=sha, gain=args.gain)
+    args.header.write_bytes("\n".join(lines).encode("utf8"))
+    summary.update(scan_sha256=hashes[0], gain=args.gain)
+    if args.repeat:
+        summary["scan_hashes"] = hashes
     args.report.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf8")
     print(json.dumps(summary, indent=2))
 

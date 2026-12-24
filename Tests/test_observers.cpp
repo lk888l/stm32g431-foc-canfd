@@ -106,6 +106,27 @@ static void encoder_tests() {
     for (auto value : sweep.table().correction_q6) {
         CHECK(std::abs(value) < 3);
     }
+    // A 64-bin projection would fold 66 and 132 into the fitted second
+    // and fourth harmonics. Reject those torque terms in either direction.
+    for (const auto sign : {1, -1}) {
+        constexpr unsigned duration = 2000000;
+        sweep.begin(16370);
+        for (unsigned point = 0; point < 2 * EncoderSweep::points; ++point) {
+            const unsigned tick = 125 + 250 * point;
+            const double x = (tick > duration ? 2 * duration - tick : tick) / double(duration);
+            const double theta = (16370.0 / encoder_cpr + sign * x) * 2 * std::numbers::pi;
+            const double ripple = 30 * std::sin(66 * theta) + 20 * std::cos(132 * theta) +
+                                  10 * std::sin(48 * theta) + 15 * std::cos(24 * theta);
+            const auto value = std::lround(sign * x * encoder_cpr + ripple + (tick > duration ? 35 : -35));
+            sweep.sample(tick, duration, value);
+        }
+        for (unsigned job = 0; job <= 3 * EncoderSweep::bins + 1; ++job) {
+            CHECK(sweep.fit(job, sign, 11, software_sincos));
+        }
+        for (auto value : sweep.table().correction_q6) {
+            CHECK(std::abs(value) < 6);
+        }
+    }
     CHECK(!calibrate(sweep, 100, -1, 160000, true, 35));
     CHECK(!sweep.table().enabled);
     CHECK(!calibrate(sweep, 100, 1, 160000, false, 0, true));

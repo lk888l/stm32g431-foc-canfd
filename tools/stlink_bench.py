@@ -11,7 +11,6 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
-import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -259,6 +258,34 @@ class Bench:
             raise RuntimeError("SWD capture request did not verify")
         return generation
 
+    def stable_bytes(self, address, size, refresh=None):
+        """Read published trace RAM without blocking on temporary files during motion."""
+        if address % 4 or size % 4 or not 0 < size <= 3072:
+            raise ValueError("Unaligned or oversized trace block")
+        # Bound each command and keep the guard serviced even on a slower
+        # adapter. The caller checks publication again after both reads.
+        data = bytearray()
+        for offset in range(0, size, 1024):
+            count = min(size-offset, 1024)//4
+            previous = None
+            for _ in range(4):
+                if refresh:
+                    refresh()
+                words = self.read(address + offset, count)
+                if words == previous:
+                    data.extend(struct.pack(f"<{count}I", *words))
+                    break
+                previous = words
+            else:
+                # A bad word in a long burst should not hide a changed block.
+                # Recover in 64-byte chunks, requiring agreement on each one.
+                for index in range(0, count, 16):
+                    if refresh:
+                        refresh()
+                    words = self.frozen_words(address + offset + index*4, min(16, count-index))
+                    data.extend(struct.pack(f"<{len(words)}I", *words))
+        return bytes(data)
+
     def frozen_capture(self, generation, count, size, refresh=None):
         ack = self.symbols["roller_trace_ack"]
         deadline = time.monotonic() + 2
@@ -270,34 +297,7 @@ class Bench:
             time.sleep(0.01)
         if self.frozen_words(self.symbols["roller_trace_count"], 1)[0] != count:
             raise RuntimeError("Trace ABI mismatch")
-        # dump_image uses the ST-Link block-memory path. read_memory's Tcl
-        # scalar loop is much slower for a full capture on HLA adapters.
-        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as stream:
-            path = Path(stream.name)
-        try:
-            previous = None
-            for _ in range(4):
-                if refresh:
-                    refresh()
-                path.write_bytes(b"")
-                self.command(f"dump_image {{{path.as_posix()}}} 0x{self.symbols['roller_trace_data']:x} {size}")
-                data = path.read_bytes()
-                if len(data) == size and data == previous:
-                    break
-                previous = data
-            else:
-                # A long adapter burst can contain a bad word. Re-read short
-                # immutable blocks and require agreement for each block.
-                chunks = []
-                address = self.symbols["roller_trace_data"]
-                for offset in range(0, size, 64):
-                    if refresh and offset % 512 == 0:
-                        refresh()
-                    words = self.frozen_words(address + offset, min(64, size-offset)//4)
-                    chunks.append(struct.pack(f"<{len(words)}I", *words))
-                data = b"".join(chunks)
-        finally:
-            path.unlink(missing_ok=True)
+        data = self.stable_bytes(self.symbols["roller_trace_data"], size, refresh)
         if (self.frozen_words(ack, 1)[0] != generation or
                 self.read(self.symbols["roller_trace_request"], 1)[0] != generation):
             raise RuntimeError("Trace was replaced during readout")
@@ -471,11 +471,11 @@ class Bench:
             while self.snapshot()["outputs"] & (1 << 10):
                 if time.monotonic() > deadline:
                     raise TimeoutError("Power did not turn off")
-            self.nmt(128)
-            self.sdo(0x6040, value=0, size=2)
             if self._guard_armed:
                 self.write(self.symbols["roller_bench_guard"], [0])
                 self._guard_armed = False
+            self.nmt(128)
+            self.sdo(0x6040, value=0, size=2)
         except BaseException:
             if self._guard_armed:
                 # Leave the CPU running so the independent timeout can gate off
@@ -487,6 +487,18 @@ class Bench:
             self.write(0x48000418, [0x04000000])
             self.write(0x40012C20, [self.read(0x40012C20, 1)[0] & ~0x111])
             raise
+
+    def guard_calibration(self):
+        """Arm the pre-operational Bench lease without enabling the drive."""
+        address = self.symbols["roller_bench_guard"]
+        active = self.symbols["roller_calibration_guard"]
+        self.write(address, [2])
+        if self.frozen_words(address, 1) != [2]:
+            raise RuntimeError("SWD calibration guard write did not verify")
+        self.nmt(128)
+        if self.frozen_words(active, 1) != [1]:
+            raise RuntimeError("SWD calibration guard did not arm")
+        self._guard_armed = True
 
     def reset_fault(self):
         self.stop()
@@ -734,6 +746,8 @@ def main(argv=None):
                 state = bench.snapshot()
                 records.append(dict(state, seconds=0))
                 require_current_feedback(state)
+                if "roller_calibration_guard" in bench.symbols:
+                    bench.guard_calibration()
                 bench.sdo(0x2100, 1, 0x776F6C73 if args.slow else 0x696C6163)
                 start = time.monotonic()
                 started = False

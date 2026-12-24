@@ -189,7 +189,7 @@ class Controller {
     Output fail_calibration(CalibrationReason reason) noexcept;
     void outer_step(const Sample& sample) noexcept;
     void reset_loops() noexcept;
-    float cogging_feedforward(const Sample& sample) noexcept;
+    float cogging_feedforward(const Sample& sample, float rotor_cosine) noexcept;
     MotorConfig config_;
     control::Trigonometry trig_;
     Command command_{};
@@ -202,9 +202,9 @@ class Controller {
     std::int32_t position_correction_{};
     bool correcting_{};
     control::Pi d_pi_{control::motor_inductance * control::tau * control::current_bandwidth,
-                      control::motor_resistance* control::tau* control::current_bandwidth},
+                      control::motor_resistance * control::tau * control::current_bandwidth},
         q_pi_{control::motor_inductance * control::tau * control::current_bandwidth,
-              control::motor_resistance* control::tau* control::current_bandwidth},
+              control::motor_resistance * control::tau * control::current_bandwidth},
         velocity_pi_{0.03F, 3.0F};
     control::CurrentObserver observer_{};
     control::CurrentEkf current_ekf_{};
@@ -223,7 +223,7 @@ class Controller {
     std::uint16_t previous_cw_{}, following_ticks_{};
     float iq_target_{}, iq_feedback_{}, velocity_setpoint_{};
     float damping_reference_{}, damping_a_per_rev_s_{};
-    float cogging_gain_{}, cogging_delay_{};
+    control::CoggingFeedforward cogging_{};
     control::PositionProfile profile_{};
     std::int64_t calibration_start_{}, calibration_segment_start_{};
     float calibration_d_sum_{}, calibration_q_sum_{}, calibration_phase_sum_{};

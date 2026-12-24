@@ -278,22 +278,18 @@ class BenchCommandsTest(unittest.TestCase):
         bench._version = 5
         bench.symbols = dict(roller_trace_request=1, roller_trace_ack=2,
                              roller_trace_count=3, roller_trace_data=4)
-        path_seen = []
-        def command(value):
-            path = Path(value.split("{", 1)[1].split("}", 1)[0])
-            path_seen.append(path)
-            path.write_bytes(b"".join(struct.pack("<I5f", n * 20, 0.2, 0.1, 0.05, 0, 0.04)
-                                       for n in range(96)))
-            return ""
+        data = b"".join(struct.pack("<I5f", n*20, 0.2, 0.1, 0.05, 0, 0.04) for n in range(96))
         memory = {1: 9, 2: 10, 3: 96}
-        with patch.object(bench, "read", side_effect=lambda address, _: [memory[address]]), \
-             patch.object(bench, "write", side_effect=lambda address, words: memory.update({address: words[0]})), \
-             patch.object(bench, "command", side_effect=command):
+        def read(address, count):
+            if address in memory:
+                return [memory[address]]
+            return struct.unpack_from(f"<{count}I", data, address-4)
+        with patch.object(bench, "read", side_effect=read), \
+             patch.object(bench, "write", side_effect=lambda address, words: memory.update({address: words[0]})):
             rows = bench.capture()
         self.assertEqual(len(rows), 96)
         self.assertEqual(rows[-1]["samples"], 1900)
         self.assertAlmostEqual(rows[0]["velocity"], 0.1)
-        self.assertFalse(path_seen[0].exists())
 
     def test_version_five_voltage_snapshot(self):
         bench = stlink_bench.Bench.__new__(stlink_bench.Bench)

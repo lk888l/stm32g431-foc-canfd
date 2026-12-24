@@ -1,9 +1,12 @@
+import json
 import math
+from pathlib import Path
+import tempfile
 import unittest
 
 try:
     import numpy as np
-    from fit_cogging import fit
+    from fit_cogging import fit, repeated_fit
 except ImportError:
     np = None
 
@@ -61,6 +64,37 @@ class CoggingFitTest(unittest.TestCase):
         rows[-1]["encoder_table_q6"][0] = 16000
         with self.assertRaisesRegex(ValueError, "Invalid encoder table"):
             fit(rows)
+
+    def test_repeated_fit_rejects_duplicate_mounting_change_and_bad_map(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = (Path(directory)/name for name in ("a.json", "b.json"))
+            rows = self.scan()
+            first.write_text(json.dumps(rows))
+            with self.assertRaisesRegex(ValueError, "separate"):
+                repeated_fit([first, first])
+            rows[-1]["seconds"] = 201.6
+            second.write_text(json.dumps(rows))
+            with self.assertRaisesRegex(ValueError, "separate"):
+                repeated_fit([first, second])
+            rows[-1]["offset"] += .003
+            for row in rows[:-1]:
+                row["calibration_angle"] -= .003
+            second.write_text(json.dumps(rows))
+            table, report, hashes = repeated_fit([first, second])
+            self.assertEqual(len(hashes), 2)
+            self.assertAlmostEqual(report["electrical_offset"], 3.1015)
+            self.assertLess(max(report["pass_rms_from_mean_a"]), 1e-6)
+            self.assertLess(abs(table.mean()), 1e-6)
+            rows[-1]["offset"] += .02
+            second.write_text(json.dumps(rows))
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                repeated_fit([first, second])
+            rows[-1]["offset"] -= .02
+            for row in rows[:-1]:
+                row["iq"] += .03*math.sin(2*math.pi*24*row["position"])
+            second.write_text(json.dumps(rows))
+            with self.assertRaisesRegex(ValueError, "Non-repeatable"):
+                repeated_fit([first, second])
 
 
 if __name__ == "__main__":

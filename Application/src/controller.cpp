@@ -63,7 +63,7 @@ void Controller::reset_loops() noexcept {
     velocity_pi_.reset();
     velocity_observer_.reset();
     harmonic_.reset();
-    cogging_gain_ = 0;
+    cogging_.reset();
     iq_target_ = 0;
     iq_feedback_ = 0;
     damping_reference_ = damping_a_per_rev_s_ = 0;
@@ -189,31 +189,17 @@ void Controller::outer_step(const Sample& s) noexcept {
     }
     previous_cw_ = command_.controlword;
 }
-float Controller::cogging_feedforward(const Sample& s) noexcept {
+float Controller::cogging_feedforward(const Sample& s, float rotor_cosine) noexcept {
     if (!cogging_matches_ || !command_.cogging_enabled || (command_.controlword & 0x100)) {
-        cogging_gain_ = 0;
+        cogging_.reset();
         return 0;
     }
-    // The implicit damper removes the known periodic load from its model.
-    // The measured 22nd and 48th orders still benefit at 4 to 8 rev/s in
-    // this mode. Keep the original taper in all other modes.
     if (ticks_ % 20U == 13U) {
-        const bool damping = damping_a_per_rev_s_ > 0;
-        const float speed = std::abs(telemetry_.velocity);
-        cogging_gain_ = damping ? std::clamp((9.0F - speed) * 0.25F, 0.0F, 1.0F) * 1.06F
-                                : std::clamp((6.0F - speed) * 0.2F, 0.0F, 1.0F);
-        const auto advance = s.voltage_angle_delay + 1.0F / (tau * current_bandwidth);
-        const float fraction = damping ? std::clamp(1.5F - 0.25F * speed, 0.5F, 1.0F) : 1.0F;
-        cogging_delay_ = fraction * advance;
+        const float advance = s.voltage_angle_delay + 1.0F / (tau * current_bandwidth);
+        cogging_.schedule(telemetry_.velocity, damping_a_per_rev_s_, advance);
     }
-    if (cogging_gain_ == 0) {
-        return 0;
-    }
-    // Compensate PWM transport and the nominal current-loop time constant.
-    // The lookup runs at 20 kHz so high spatial harmonics do not alias at the
-    // 1 kHz motion-loop rate. This does not increase the total current limit.
-    const float lead = dt * static_cast<float>(missed_angles_) + cogging_delay_;
-    return cogging_gain_ * cogging_lookup(last_angle_ + tracker_.velocity() * lead);
+    return cogging_.current(last_angle_, tracker_.velocity(), dt * static_cast<float>(missed_angles_),
+                            rotor_cosine);
 }
 Output Controller::calibration_step(const Sample& s) noexcept {
     // Pole pairs are known from the motor specification. Never replace 11 with
@@ -281,12 +267,11 @@ Output Controller::calibration_step(const Sample& s) noexcept {
         offset_cosine_ = 0;
         calibration_ = Calibration::sweep;
     } else if (calibration_ == Calibration::sweep) {
-        // One complete mechanical revolution in each direction at 0.125 rev/s.
-        // The old four electrical revolutions sampled only 4/11 of this motor.
+        // One mechanical revolution per direction at 0.125 or 0.01 rev/s.
         const std::uint32_t sweep_ticks = calibration_slow_ ? 2000000U : 160000U;
         const std::uint32_t segment_ticks = calibration_slow_ ? 100000U : 10000U;
         const bool reverse = calibration_tick_ > sweep_ticks;
-        sweep_.sample(calibration_tick_, sweep_ticks, tracker_.counts() - calibration_start_);
+        sweep_.sample(calibration_tick_, sweep_ticks, tracker_.counts() - calibration_start_, trig_);
         const float travel =
             static_cast<float>(config_.pole_pairs) * tau *
             static_cast<float>(reverse ? 2 * sweep_ticks - calibration_tick_ : calibration_tick_) /
@@ -576,7 +561,7 @@ Output Controller::step(const Sample& s) noexcept {
             iq_feedback_ = std::clamp(iq_feedback_, -max_i, max_i);
         }
         float feedback = iq_feedback_;
-        const float compensation = cogging_feedforward(s);
+        const float compensation = cogging_feedforward(s, current_sc.cosine);
         if (state_.state() == State::enabled &&
             (command_.mode == Mode::mit || command_.mode == Mode::velocity)) {
             if (damping_a_per_rev_s_ > 0 && s.power_ready && finite && trig_ok) {

@@ -1,4 +1,4 @@
-"""Offline mirror of the 4015 feedforward in the low-speed, full-gain range."""
+"""Offline mirror of the periodic feedforward in the low-speed, full-gain range."""
 import hashlib
 import math
 import re
@@ -38,6 +38,31 @@ def map_info(path):
     meta["sha256"] = hashlib.sha256(data).hexdigest()
     meta["sha256_lf"] = hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
     return meta, np.asarray(codes, dtype=float) * (1e-4 * meta["gain"])
+
+
+def quantize(requested, scale, limit):
+    """Bound the peak and exclude any DC component, including rounding error."""
+    if not np.isfinite(requested).all() or not 0 < limit < 32768 or not 0 < scale <= 1.e-4:
+        raise ValueError("Invalid table or quantizer bounds")
+    units = requested / scale
+    left, right = min(units), max(units)
+    for _ in range(48):
+        shift = (left + right) / 2
+        precise = np.clip(units-shift, -limit, limit)
+        if precise.mean() > 0:
+            left = shift
+        else:
+            right = shift
+    codes = np.rint(precise).astype(int)
+    bias = int(codes.sum())
+    if bias:
+        sign = np.sign(bias)
+        free = np.flatnonzero(codes*sign > -limit)
+        order = np.argsort(((precise-codes)*sign)[free], kind="stable")
+        codes[free[order[:abs(bias)]]] -= sign
+    if codes.sum() or np.max(abs(codes)) > limit:
+        raise ValueError("Cannot quantize a bounded zero-mean correction")
+    return codes
 
 
 def profile_lines(profile):

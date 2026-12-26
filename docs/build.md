@@ -44,12 +44,12 @@ python tools/check_project.py
 
 ADC1/ADC2 的七个同步 rank 依次采样 A/B 三次、C/母线三次、NTC/母线一次，使用 CDR 32 位循环 DMA。TIM1 CCR4 的 CubeMX 初值为 3920，运行时由 `Board::start_sampling()` 改为 3760。PWM A/B/C=CH1/2/3、SPI3 mode1/8bit/5 MHz、TIM1/SSI NVIC=1、ADC DMA NVIC=2、CAN=PB8/9、nSLEEP=PB10。DMA1 通道 2/3 由 SSI 驱动管理。重新生成时保留 `stm32g4xx_it.c` 中的 DMA1 Channel1 分发与 DWT 计时代码。FreeRTOS 静态内核拥有 SysTick、SVC 和 PendSV。
 
-实际链接脚本为 `linker/STM32G431CB_FLASH.ld`。禁止动态分配。20 kHz 控制域及关键中断源文件在 MCU 构建中统一使用 `-O3 -fno-math-errno`，保留浮点有限性检查。
+实际链接脚本为 `linker/STM32G431CB_FLASH.ld`。禁止动态分配。20 kHz 控制域及关键中断源文件在 MCU 构建中使用 `-O3 -fno-math-errno -flto`，保留浮点有限性检查。`bench.cpp` 单独编译以保留 SWD 读取的波形和统计数据。构建脚本检查硬件快照和台架专用符号是否符合目标版本。
 
 ## 验证边界
 
 Host 覆盖 MT6701 全部 18 位负载 CRC 和单比特翻转、完整 SVPWM 圆周、重建/预测、速度换向、校准失步、非有限值故障复位、NMT 同批状态边界、CAN-FD 和 Flash 掉电日志。硬件 Bringup 覆盖静止编码器、ADC 母线、内部 CAN 回环、协议只读访问。
 
-2026-11-17 的 [首轮记录](motor-commissioning.md) 与 [第二轮性能记录](motor-performance.md) 保留旧版测试条件。观测器及板载计时见 [MIT 与采样验证](mit-observer-can0.md)。多轮校准、整圈低速对照、实体 CAN0 验证及局限见 [4015 低速台架记录](low-speed-4015.md)。真实 R/L/Kt、示波器采样建立时间、带载阶跃与满电压带载工况仍需单独确认。
+本分支的台架和验证步骤见 [G2208 调试记录](motor-2208.md)。[4015 低速台架记录](low-speed-4015.md) 及更早报告保留旧电机测试条件。示波器采样时序、轴端力矩、带载阶跃与温升仍需单独确认。
 
 表格拟合工具 `fit_cogging.py`、`fit_cogging_residual.py`，校准和测量工具 `precision_calibration.py`、`low_speed.py`、`low_speed_report.py` 以及 `motor_response.py spectrum` 依赖 NumPy。固件构建和基础 SWD 控制使用 Python 标准库。运行 `python -m unittest discover -s tools` 时请检查 NumPy 相关用例是否被跳过。

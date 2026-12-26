@@ -16,6 +16,12 @@ struct SavedSettingsV4 {
     SavedSettings base{.version = 4};
     control::EncoderTable encoder{};
 };
+// Keep the old payload as a prefix so migration needs only one buffer.
+// The model tag is covered by the journal CRC along with both calibrations.
+struct SavedSettingsV5 {
+    SavedSettingsV4 parameters{.base = {.version = 5}};
+    std::uint32_t motor_model{control::motor_model};
+};
 struct SavedSettingsV1 {
     std::uint32_t version{1};
     drive::MotorConfig motor{};
@@ -23,6 +29,7 @@ struct SavedSettingsV1 {
 };
 static_assert(sizeof(RollerODV1) == 768 && sizeof(SavedSettingsV1) == 788);
 static_assert(sizeof(SavedSettings) == 1044 && sizeof(SavedSettingsV4) == 1176);
+static_assert(sizeof(SavedSettingsV5) == 1180);
 class Node final : public Module {
   public:
     Node(RollerCanTransport& transport, Channels& channels, ParameterStore& store) noexcept

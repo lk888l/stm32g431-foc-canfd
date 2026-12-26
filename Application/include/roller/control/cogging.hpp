@@ -43,16 +43,18 @@ class CoggingFeedforward {
         gain_ = 0;
     }
 
-    // Run at 1 kHz, staggered from the motion tick. Preserve the high-speed taper
-    // and scale the low-speed corrections down with small MIT gains.
+    // The 12th and 14th mechanical orders are still strong at 9 rev/s.
+    // Taper at higher speed, before approaching the current-loop bandwidth.
     void schedule(float velocity, float amps_per_rev_s, float advance) noexcept {
         const bool damping = amps_per_rev_s > 0;
         const float speed = std::abs(velocity);
-        gain_ = damping ? std::clamp((9.0F - speed) * 0.25F, 0.0F, 1.0F) * damping_gain
+        gain_ = damping ? std::clamp((17.0F - speed) * 0.125F, 0.0F, 1.0F) * damping_gain
                         : std::clamp((6.0F - speed) * 0.2F, 0.0F, 1.0F);
-        const float fraction = damping ? std::clamp(1.5F - 0.25F * speed, 0.5F, 1.0F) : 1.0F;
-        low_ = std::clamp(std::min(2.0F - 1.5F * speed, amps_per_rev_s * (1.0F / 0.65F)), 0.0F, 1.0F);
-        delay_ = fraction * advance + low_ * cogging::extra_lead_s;
+        if constexpr (cogging::extra_lead_s != 0 || cogging::phase_lead_counts != 0 ||
+                      cogging::sixth_a_per_rev_s != 0) {
+            low_ = std::clamp(std::min(2.0F - 1.5F * speed, amps_per_rev_s * (1.0F / 0.65F)), 0.0F, 1.0F);
+        }
+        delay_ = advance + low_ * cogging::extra_lead_s;
     }
 
     // Evaluate at 20 kHz. The time lead accounts for delay. The bounded
@@ -62,7 +64,7 @@ class CoggingFeedforward {
             return 0;
         }
         const float phase = raw_angle + raw_rad_s * (age + delay_);
-        if (low_ == 0) {
+        if ((cogging::phase_lead_counts == 0 && cogging::sixth_a_per_rev_s == 0) || low_ == 0) {
             return gain_ * cogging_lookup(phase);
         }
         const float raw_rev_s = raw_rad_s * (1.0F / tau);

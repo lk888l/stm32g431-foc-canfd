@@ -74,7 +74,7 @@ constexpr AdcFrame decode_adc_frame(const AdcRanks& ranks,
     const auto bus = median3(high(3), high(4), high(5));
     // A/B share the first three holds, C is acquired separately. The
     // limiting aperture is the first one on A/B and the last one on C.
-    if (current_window_valid(std::max(duty[0], duty[1]), 0) && current_window_valid(duty[2], 5)) {
+    if (current_window_valid(std::max(duty[0], duty[1]), 0) && current_window_valid(duty[2], 5)) [[likely]] {
         const auto a = triplet(low(0), low(1), low(2));
         const auto b = triplet(high(0), high(1), high(2));
         const auto c = triplet(low(3), low(4), low(5));
@@ -82,7 +82,7 @@ constexpr AdcFrame decode_adc_frame(const AdcRanks& ranks,
                        bus,
                        low(6),
                        static_cast<std::uint8_t>(a.valid | (b.valid << 1) | (c.valid << 2))};
-        if (frame.current_mask == 7) {
+        if (frame.current_mask == 7) [[likely]] {
             frame.thirds = {a.trimmed, b.trimmed, c.trimmed};
             // Estimate relative noise powers from same-period spreads. A
             // floor of 8 counts per channel avoids excess confidence in a tie.

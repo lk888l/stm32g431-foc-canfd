@@ -362,6 +362,39 @@ static void position_mode_tests() {
         CHECK(fixture.q_voltage() < 0);
     }
 }
+static void motor_protection_tests() {
+    using namespace drive;
+    for (auto fault : {Fault::overcurrent, Fault::overvoltage, Fault::encoder}) {
+        ControlFixture f{Mode::torque};
+        const auto healthy = f.sample;
+        const int duration = fault == Fault::encoder ? 20 : 10;
+        auto bad = healthy;
+        if (fault == Fault::overvoltage) {
+            bad.bus_voltage = 24.2F;
+        } else if (fault == Fault::overcurrent) {
+            bad.current_mask = 5;
+            bad.current.c = -1.1F;
+        } else {
+            bad.encoder_ok = false;
+        }
+        for (int i = 1; i < duration; ++i) {
+            CHECK(f.controller.step(bad).enable);
+        }
+        CHECK(f.controller.step(healthy).enable);
+        for (int i = 1; i < duration; ++i) {
+            CHECK(f.controller.step(bad).enable);
+        }
+        const auto output = f.controller.step(bad);
+        CHECK(!output.enable && output.stop);
+        CHECK(f.controller.telemetry().fault == fault);
+        CHECK(!f.controller.step(healthy).enable);
+    }
+    ControlFixture missing{Mode::torque};
+    missing.sample.current_mask = 5;
+    missing.sample.current.b = 5; // Invalid aperture, not a measured overcurrent.
+    missing.run(40);
+    CHECK(!(missing.controller.telemetry().warnings & current_warning));
+}
 static void controller_tests() {
     position_mode_tests();
     using namespace drive;
@@ -671,8 +704,8 @@ static void current_loop_tests(bool current_ekf_enabled) {
             const auto output = controller.step(sample);
             CHECK(output.enable);
             const auto v = clarke({output.duty.a * 12, output.duty.b * 12, output.duty.c * 12});
-            alpha += (v.alpha - 2 * alpha) * Controller::dt / 0.001F;
-            beta += (v.beta - 2 * beta) * Controller::dt / 0.001F;
+            alpha += (v.alpha - 10.1F * alpha) * Controller::dt / 0.0015F;
+            beta += (v.beta - 10.1F * beta) * Controller::dt / 0.0015F;
         }
         CHECK(std::abs(beta - config.current_limit * static_cast<float>(target) / 1000) < 0.003F);
         CHECK(std::abs(alpha) < 0.001F);
@@ -709,8 +742,8 @@ static void current_loop_tests(bool current_ekf_enabled) {
             const auto output = controller.step(sample);
             CHECK(output.enable);
             const auto v = clarke({output.duty.a * 12, output.duty.b * 12, output.duty.c * 12});
-            alpha += (v.alpha - 2 * alpha) * Controller::dt / 0.001F;
-            beta += (v.beta - 2 * beta) * Controller::dt / 0.001F;
+            alpha += (v.alpha - 10.1F * alpha) * Controller::dt / 0.0015F;
+            beta += (v.beta - 10.1F * beta) * Controller::dt / 0.0015F;
         }
         const auto limit = config.current_limit * static_cast<float>(trial.max_torque) / 1000;
         const auto expected = std::clamp(trial.expected_torque / config.torque_constant, -limit, limit);
@@ -1161,9 +1194,10 @@ static void legacy_settings_tests() {
         ProtocolFixture f{bytes};
         CHECK(f.storage.data.size() == bytes.size());
         CHECK(std::equal(f.storage.data.begin(), f.storage.data.end(), bytes.begin()));
-        CHECK(f.telemetry.config.electrical_offset == 0 && f.telemetry.config.torque_constant == 0.23F);
-        CHECK(f.telemetry.config.pole_pairs == 11 && f.telemetry.config.direction == 1);
-        CHECK(f.telemetry.config.current_limit == 1.4F && f.telemetry.config.calibrated == 0);
+        CHECK(f.telemetry.config.electrical_offset == 0 &&
+              f.telemetry.config.torque_constant == motor_torque_constant);
+        CHECK(f.telemetry.config.pole_pairs == 7 && f.telemetry.config.direction == 1);
+        CHECK(f.telemetry.config.current_limit == 0.8F && f.telemetry.config.calibrated == 0);
         CHECK(OD_RAM.x2001_01 == 7 && OD_RAM.x1017_00 == 321);
         CHECK(f.bus.nominal == 1000000 && f.bus.data_bitrate == 5000000 && f.bus.brs);
         CHECK(OD_RAM.x1400_01 == 0x222 && OD_RAM.x1600_00 == 2 && OD_RAM.x1600_08 == 0x607A0020);
@@ -1171,16 +1205,16 @@ static void legacy_settings_tests() {
         CHECK(OD_RAM.x6081_00 == 3 && OD_RAM.x6083_00 == 4 && OD_RAM.x6084_00 == 5 && OD_RAM.x6085_00 == 6);
         CHECK(OD_RAM.x6040_00 == 0 && OD_RAM.x6060_00 == 0 && OD_RAM.x60ff_00 == 0);
         CHECK(f.sdo(0x1010, 1, 0x23, 0x65766173).data[0] == 0x60);
-        protocol::SavedSettingsV4 record;
+        protocol::SavedSettingsV5 record;
         CHECK(f.storage.read(std::as_writable_bytes(std::span{&record, 1})));
-        const auto& saved = record.base;
-        CHECK(saved.version == 4 && saved.motor.calibrated == 0 && saved.motor.electrical_offset == 0);
-        CHECK(record.encoder.enabled == 0);
+        const auto& saved = record.parameters.base;
+        CHECK(saved.version == 5 && saved.motor.calibrated == 0 && saved.motor.electrical_offset == 0);
+        CHECK(record.parameters.encoder.enabled == 0);
         CHECK(saved.dictionary.x2001_02 == 1000000 && saved.dictionary.x2001_03 == 5000000);
         CHECK(f.node.stop());
         protocol::Node rebooted{f.transport, f.channels, f.storage};
         const auto motor = rebooted.load_settings();
-        CHECK(motor.calibrated == 0 && motor.direction == 1 && motor.pole_pairs == 11);
+        CHECK(motor.calibrated == 0 && motor.direction == 1 && motor.pole_pairs == 7);
         CHECK(OD_RAM.x1600_08 == 0x607A0020 && OD_RAM.x2001_01 == 7);
     }
     // A v2 commit has a different payload length. At every flash operation,
@@ -1212,16 +1246,37 @@ static void legacy_settings_tests() {
 }
 static void encoder_settings_tests() {
     OD_reset_defaults();
+    CHECK(OD_RAM.x2100_03 == motor_pole_pairs);
+    CHECK(OD_RAM.x2100_06 == motor_rated_current && OD_RAM.x2100_07 == motor_torque_constant);
+    CHECK(std::abs(OD_RAM.x6076_00 - motor_rated_current * motor_torque_constant) < 1.e-7F);
     protocol::SavedSettings old;
     old.dictionary = OD_RAM;
     old.dictionary.x6072_00 = 214;
     old.motor = {3.12F, 0.23F, 1.4F, 11, 1, 1};
     const auto v3 = std::as_bytes(std::span{&old, 1});
-    protocol::SavedSettingsV4 record;
+    for (auto poles : {11U, 7U}) {
+        protocol::SavedSettingsV4 archived;
+        archived.base.dictionary = old.dictionary;
+        archived.base.dictionary.x1017_00 = 450;
+        archived.base.motor = old.motor;
+        archived.base.motor.pole_pairs = static_cast<std::uint16_t>(poles);
+        archived.base.motor.current_limit = 0.5F;
+        archived.encoder.enabled = 1;
+        archived.encoder.correction_q6[1] = 128;
+        ProtocolFixture f{std::as_bytes(std::span{&archived, 1})};
+        CHECK(!f.telemetry.config.calibrated && !f.node.encoder_table().enabled);
+        CHECK(f.telemetry.config.electrical_offset == 0 && f.telemetry.config.direction == 1);
+        CHECK(f.telemetry.config.current_limit == 0.8F && f.telemetry.config.pole_pairs == 7);
+        CHECK(OD_RAM.x6072_00 == 214 && OD_RAM.x1017_00 == 450);
+        CHECK(std::memcmp(f.storage.data.data(), &archived, sizeof(archived)) == 0);
+    }
+    protocol::SavedSettingsV5 record;
     const auto writable = std::as_writable_bytes(std::span{&record, 1});
     {
         ProtocolFixture f{v3};
-        CHECK(f.telemetry.config.calibrated && f.telemetry.config.electrical_offset == 3.12F);
+        CHECK(!f.telemetry.config.calibrated && f.telemetry.config.electrical_offset == 0);
+        CHECK(f.telemetry.config.pole_pairs == 7 && f.telemetry.config.current_limit == 0.8F);
+        CHECK(OD_RAM.x2100_03 == 7 && OD_RAM.x2100_06 == 0.8F && OD_RAM.x2100_07 == motor_torque_constant);
         CHECK(!f.node.encoder_table().enabled && OD_RAM.x6072_00 == 214);
         CHECK(f.storage.data.size() == v3.size());
         f.telemetry.samples = 5000;
@@ -1237,31 +1292,49 @@ static void encoder_settings_tests() {
         table.correction_q6[0] = 240;
         table.correction_q6[63] = -240;
         CHECK(f.channels.encoder_tables.push(table));
+        f.telemetry.config.calibrated = 1;
         f.telemetry.config.electrical_offset = 3.11F;
         f.telemetry.calibration = drive::Calibration::complete;
         CHECK(f.sdo(0x2100, 1, 0x23, 0x66666F6C).data[0] == 0x60);
         CHECK(!f.process().encoder_table_enabled);
         CHECK(f.sdo(0x1010, 1, 0x23, 0x65766173).data[0] == 0x60);
         CHECK(f.storage.read(writable));
-        CHECK(record.base.version == 4 && record.base.motor.calibrated);
-        CHECK(record.encoder.enabled && record.encoder.correction_q6 == table.correction_q6);
+        CHECK(record.parameters.base.version == 5 && record.parameters.base.motor.calibrated);
+        CHECK(record.parameters.encoder.enabled &&
+              record.parameters.encoder.correction_q6 == table.correction_q6);
     }
     {
         ProtocolFixture f{writable};
         CHECK(f.telemetry.config.electrical_offset == 3.11F && f.telemetry.config.calibrated);
         CHECK(f.process().encoder_table_enabled && f.node.encoder_table().enabled);
-        CHECK(f.node.encoder_table().correction_q6 == record.encoder.correction_q6);
+        CHECK(f.node.encoder_table().correction_q6 == record.parameters.encoder.correction_q6);
         CHECK(OD_RAM.x6072_00 == 214 && OD_RAM.x6040_00 == 0);
         CHECK(f.sdo(0x1011, 1, 0x23, 0x64616F6C).data[0] == 0x60);
-        protocol::SavedSettingsV4 defaults;
+        protocol::SavedSettingsV5 defaults;
         CHECK(f.storage.read(std::as_writable_bytes(std::span{&defaults, 1})));
-        CHECK(defaults.base.version == 4 && defaults.base.dictionary.x6072_00 == 1000);
-        CHECK(!defaults.encoder.enabled && !defaults.base.motor.calibrated);
+        CHECK(defaults.parameters.base.version == 5 && defaults.parameters.base.dictionary.x6072_00 == 1000);
+        CHECK(!defaults.parameters.encoder.enabled && !defaults.parameters.base.motor.calibrated);
         CHECK(f.node.encoder_table().enabled && OD_RAM.x6072_00 == 214);
     }
-    {
+    for (unsigned error = 0; error < 5; ++error) {
         auto invalid = record;
-        invalid.encoder.correction_q6[2] = 32000;
+        switch (error) {
+        case 0:
+            invalid.parameters.encoder.correction_q6[2] = 32000;
+            break;
+        case 1:
+            invalid.motor_model = 0x4015;
+            break;
+        case 2:
+            invalid.parameters.base.motor.pole_pairs = 11;
+            break;
+        case 3:
+            invalid.parameters.base.motor.current_limit = 1.4F;
+            break;
+        case 4:
+            invalid.parameters.encoder = {};
+            break;
+        }
         ProtocolFixture f{std::as_bytes(std::span{&invalid, 1})};
         CHECK(!f.telemetry.config.calibrated && !f.node.encoder_table().enabled);
         CHECK(OD_RAM.x6072_00 == 214);
@@ -1275,12 +1348,12 @@ static void encoder_settings_tests() {
         pages.budget = static_cast<int>(cut);
         ParameterJournal boot{pages};
         const bool committed = boot.write(writable);
-        protocol::SavedSettingsV4 restored;
+        protocol::SavedSettingsV5 restored;
         protocol::SavedSettings previous;
         CHECK(boot.read_current(std::as_writable_bytes(std::span{&restored, 1})) == committed);
         CHECK(boot.read_current(std::as_writable_bytes(std::span{&previous, 1})) != committed);
         if (committed) {
-            CHECK(restored.encoder.correction_q6 == record.encoder.correction_q6);
+            CHECK(restored.parameters.encoder.correction_q6 == record.parameters.encoder.correction_q6);
             // The first write used slot 1, the upgrade committed in slot 0.
             pages.memory[0][16 + sizeof(previous)] ^= std::byte{1};
             CHECK(boot.read_current(std::as_writable_bytes(std::span{&previous, 1})));
@@ -1297,7 +1370,11 @@ static void saved_settings_tests() {
     encoder_settings_tests();
     ProtocolFixture f;
     f.telemetry.config.calibrated = 1;
-    f.telemetry.config.pole_pairs = 11;
+    f.telemetry.config.pole_pairs = 7;
+    EncoderTable table;
+    table.enabled = 1;
+    CHECK(f.channels.encoder_tables.push(table));
+    CHECK(f.sdo(0x2100, 6, 0x23, std::bit_cast<std::uint32_t>(0.81F)).data[0] == 0x80);
     CHECK(f.sdo(0x2100, 6, 0x23, std::bit_cast<std::uint32_t>(0.2F)).data[0] == 0x60);
     CHECK(f.sdo(0x2001, 1, 0x2F, 2).data[0] == 0x60);
     CHECK(f.sdo(0x60FF, 0, 0x23, std::bit_cast<std::uint32_t>(3.0F)).data[0] == 0x60);
@@ -1306,7 +1383,7 @@ static void saved_settings_tests() {
     CHECK(f.node.stop());
     protocol::Node restarted{f.transport, f.channels, f.storage};
     const auto config = restarted.load_settings();
-    CHECK(config.pole_pairs == 11 && config.calibrated == 1 && config.current_limit == 0.2F);
+    CHECK(config.pole_pairs == 7 && config.calibrated == 1 && config.current_limit == 0.2F);
     CHECK(OD_RAM.x2001_01 == 2);
     CHECK(OD_RAM.x6060_00 == 0);
     CHECK(OD_RAM.x60ff_00 == 0);
@@ -1403,23 +1480,29 @@ static void current_ekf_voltage_bias_tests() {
     const float decay = std::exp(-motor_resistance * dt / motor_inductance);
     // Same zero net modeled voltage at each speed. A small unmodeled
     // current step should get more ADC weight as back-EMF uncertainty rises.
-    for (float rev_s : {0.0F, -2.0F, 2.0F, 40.0F}) {
+    float stationary_gain = 0;
+    for (float rev_s : {0.0F, -2.0F, 2.0F, -20.0F, 20.0F}) {
         CurrentEkf filter;
         const AlphaBeta emf{0, rev_s * tau * motor_back_emf};
         for (unsigned tick = 0; tick < 200; ++tick) {
             (void)filter.update({}, 7, emf, emf, dt);
         }
         const auto measured_step = filter.update({0.1F, -0.05F, -0.05F}, 7, emf, emf, dt);
-        CHECK(measured_step.a > (rev_s == 0 ? 0.05F : 0.085F));
+        if (rev_s == 0) {
+            stationary_gain = measured_step.a;
+        } else {
+            CHECK(measured_step.a > stationary_gain);
+        }
+        CHECK(measured_step.a > (std::abs(rev_s) >= 20 ? 0.085F : 0.05F));
         CHECK(measured_step.a <= (rev_s == 0 ? 0.07F : 0.1F));
     }
     // Test constant inverter-voltage error at standstill, then a rotor-
-    // synchronous voltage error at +/-2 mechanical rev/s with 11 pole pairs.
+    // synchronous voltage error at +/-2 mechanical rev/s with seven pole pairs.
     for (float rev_s : {0.0F, -2.0F, 2.0F}) {
         CurrentEkf filter;
         AlphaBeta plant{};
         for (unsigned tick = 0; tick < 8000; ++tick) {
-            const float theta = tau * rev_s * 11 * static_cast<float>(tick) * dt;
+            const float theta = tau * rev_s * motor_pole_pairs * static_cast<float>(tick) * dt;
             const auto rotor = software_sincos(theta);
             const auto command = inverse_park({0.15F, 0.05F}, rotor.sine, rotor.cosine);
             const auto error = inverse_park({0.12F, -0.18F}, rotor.sine, rotor.cosine);
@@ -1480,7 +1563,7 @@ static void v2_regressions() {
     observer.reset();
     float plant = 0;
     for (int i = 0; i < 1000; ++i) {
-        plant += (1.0F - 1.8F * plant) * Controller::dt / (0.0013F / 3.0F);
+        plant += (1.0F - motor_resistance * plant) * Controller::dt / motor_inductance;
         const auto estimate =
             observer.update({plant, -plant / 2, -plant / 2}, i % 10 < 7 ? 7 : 0, {1, 0}, {}, Controller::dt);
         CHECK(std::abs(estimate.a - plant) < 1e-5F);
@@ -1584,7 +1667,7 @@ static void v2_regressions() {
         OD_reset_defaults();
         v2.dictionary = OD_RAM;
         ProtocolFixture f{std::as_bytes(std::span{&v2, 1})};
-        CHECK(f.telemetry.config.pole_pairs == 11 && f.telemetry.config.calibrated == 0);
+        CHECK(f.telemetry.config.pole_pairs == 7 && f.telemetry.config.calibrated == 0);
     }
 }
 int main() {
@@ -1598,6 +1681,7 @@ int main() {
     queue_tests();
     lifecycle_tests();
     controller_tests();
+    motor_protection_tests();
     protocol_tests();
     journal_tests();
     current_loop_tests(false);

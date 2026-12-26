@@ -1882,7 +1882,7 @@ ParameterName=pole_pairs
 ObjectType=0x7
 DataType=0x0006
 AccessType=ro
-DefaultValue=11
+DefaultValue=7
 PDOMapping=0
 [2100sub4]
 ParameterName=direction
@@ -1903,14 +1903,14 @@ ParameterName=current_limit_a
 ObjectType=0x7
 DataType=0x0008
 AccessType=rw
-DefaultValue=1.4
+DefaultValue=0.8
 PDOMapping=0
 [2100sub7]
 ParameterName=torque_constant
 ObjectType=0x7
 DataType=0x0008
 AccessType=rw
-DefaultValue=0.23
+DefaultValue=0.066
 PDOMapping=0
 [2100sub8]
 ParameterName=command_warning_ms
@@ -2178,7 +2178,7 @@ ParameterName=peak_torque
 ObjectType=0x7
 DataType=0x0008
 AccessType=ro
-DefaultValue=0.011936621
+DefaultValue=0.0528
 PDOMapping=0
 [6077]
 ParameterName=actual_torque

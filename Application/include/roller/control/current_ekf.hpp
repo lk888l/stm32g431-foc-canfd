@@ -12,40 +12,50 @@ struct CurrentApertures {
 class CurrentEkf {
   public:
     Abc update(Abc measured, std::uint8_t mask, AlphaBeta voltage, AlphaBeta emf, float dt, SinCos rotor = {},
-               const CurrentApertures& apertures = {}) noexcept {
+               const CurrentApertures& apertures = {}, bool holding = false) noexcept {
         // Trapezoidal RL discretization with constant net voltage over dt.
         const float gain = dt / (motor_inductance + 0.5F * dt * resistance_);
         const float decay = 1.0F - gain * resistance_;
         const auto correction = inverse_park(voltage_error_, rotor.sine, rotor.cosine);
         const float next_a = decay * alpha_ + gain * (voltage.alpha - emf.alpha + correction.alpha);
         const float next_b = decay * beta_ + gain * (voltage.beta - emf.beta + correction.beta);
-        // Jacobian wrt R, including the resistance dependence of gain.
-        const float ar = -0.5F * gain * (alpha_ + next_a);
-        const float br = -0.5F * gain * (beta_ + next_b);
+        const bool full = mask == 7U && apertures.c_weight >= 0;
+        const bool quiet = holding && full;
+        constexpr float running_q = 0.015F * 0.015F;
+        if (quiet) {
+            // R is poorly observable at low holding currents. Freeze it and
+            // use independent steady-state priors for the two current axes.
+            // At 20 kHz, decay ~0.75 and 1 mA process noise give a prior
+            // variance close to (1 mA)^2 / (1 - decay^2).
+            p_aa_ = p_bb_ = 0.0015F * 0.0015F;
+            p_ab_ = p_ar_ = p_br_ = 0;
+        } else {
+            // Jacobian wrt R, including the resistance dependence of gain.
+            const float ar = -0.5F * gain * (alpha_ + next_a);
+            const float br = -0.5F * gain * (beta_ + next_b);
+            // Symmetric upper triangle of F * P * F' + Q.
+            const float far = decay * p_ar_ + ar * p_rr_;
+            const float fbr = decay * p_br_ + br * p_rr_;
+            // One prediction from a trusted frame retains the fitted 6%
+            // back-EMF uncertainty. Longer gaps use 30%.
+            const float emf_gain = (full || trusted_ ? 0.06F : 0.30F) * gain;
+            const float current_q =
+                running_q + emf_gain * emf_gain * (emf.alpha * emf.alpha + emf.beta * emf.beta);
+            p_aa_ = decay * (decay * p_aa_ + ar * p_ar_) + ar * far + current_q;
+            p_ab_ = decay * (decay * p_ab_ + ar * p_br_) + br * far;
+            p_bb_ = decay * (decay * p_bb_ + br * p_br_) + br * fbr + current_q;
+            p_ar_ = far;
+            p_br_ = fbr;
+            p_rr_ += dt * 0.000025F; // ohm^2/s
+        }
         alpha_ = next_a;
         beta_ = next_b;
-        // Symmetric upper triangle of F * P * F' + Q. Q accounts for
-        // inverter voltage/deadtime error and slow winding temperature change.
-        const float far = decay * p_ar_ + ar * p_rr_;
-        const float fbr = decay * p_br_ + br * p_rr_;
-        // Back-EMF uncertainty is converted to A^2 through the same RL
-        // gain. Use the fitted 6% term with full aperture data and for
-        // one prediction from a trusted frame. Longer gaps use 30%.
-        const bool full = mask == 7U && apertures.c_weight >= 0;
-        const float emf_gain = (full || trusted_ ? 0.06F : 0.30F) * gain;
-        const float current_q =
-            0.015F * 0.015F + emf_gain * emf_gain * (emf.alpha * emf.alpha + emf.beta * emf.beta);
-        p_aa_ = decay * (decay * p_aa_ + ar * p_ar_) + ar * far + current_q;
-        p_ab_ = decay * (decay * p_ab_ + ar * p_br_) + br * far;
-        p_bb_ = decay * (decay * p_bb_ + br * p_br_) + br * fbr + current_q;
-        p_ar_ = far;
-        p_br_ = fbr;
-        p_rr_ += dt * 0.000025F; // ohm^2/s
 
         // Independent phase measurements, in ampere after offset and gain
         // correction. Invalid PWM windows contribute no measurement.
         constexpr float phase_variance = 0.020F * 0.020F;
-        if (mask == 7U) {
+        std::uint8_t large_frames = 0;
+        if (mask == 7U) [[likely]] {
             // Clarke gives two orthogonal measurements with variance 2R/3.
             // This also rejects common-mode error and saves one scalar update.
             float variance = (2.0F / 3) * phase_variance;
@@ -76,9 +86,21 @@ class CurrentEkf {
             // At 20 kHz this gain trims DC error on a several-ms timescale.
             const bool consistent = std::abs(imbalance) < 0.07F;
             trusted_ = full && consistent;
-            if (consistent) {
+            if (consistent) [[likely]] {
                 const auto residual = park({i.alpha - next_a, i.beta - next_b}, rotor.sine, rotor.cosine);
-                constexpr float trim_gain = 0.12F; // V/A per complete frame
+                if (quiet) {
+                    // Correlated ADC bursts can pass the sum check for two
+                    // consecutive periods. Require 100 us of persistence,
+                    // except for a large step. Raw protection is independent.
+                    const float change = residual.d * residual.d + residual.q * residual.q;
+                    if (change > 0.050F * 0.050F) {
+                        large_frames = static_cast<std::uint8_t>(std::min(large_frames_ + 1, 3));
+                        if (large_frames == 3 || change > 0.150F * 0.150F) {
+                            p_aa_ = p_bb_ = running_q;
+                        }
+                    }
+                }
+                const float trim_gain = quiet ? 0.025F : 0.12F; // V/A per complete frame
                 voltage_error_.d = std::clamp(voltage_error_.d + trim_gain * residual.d, -0.8F, 0.8F);
                 voltage_error_.q = std::clamp(voltage_error_.q + trim_gain * residual.q, -0.8F, 0.8F);
             } else {
@@ -90,7 +112,14 @@ class CurrentEkf {
                 const float excess = imbalance * imbalance - 0.07F * 0.07F;
                 variance += (0.2F + 200.0F * std::max(p_aa_, p_bb_)) * excess;
             }
-            correct_pair(i.alpha - next_a, i.beta - next_b, variance);
+            if (quiet) {
+                const float k = p_aa_ / (p_aa_ + variance);
+                alpha_ += k * (i.alpha - next_a);
+                beta_ += k * (i.beta - next_b);
+                p_aa_ = p_bb_ = k * variance;
+            } else {
+                correct_pair(i.alpha - next_a, i.beta - next_b, variance);
+            }
         } else {
             if (trusted_) {
                 // A missing phase removes the KCL cross-check. Test the
@@ -121,6 +150,7 @@ class CurrentEkf {
                 correct(measured.c, -0.5F, -0.5F * sqrt3, phase_variance);
             }
         }
+        large_frames_ = large_frames;
         // Limit parameter drift when the rotor is idle and R is unobservable.
         resistance_ = std::clamp(resistance_, 0.8F * motor_resistance, 1.5F * motor_resistance);
         return {alpha_, -0.5F * alpha_ + 0.5F * sqrt3 * beta_, -0.5F * alpha_ - 0.5F * sqrt3 * beta_};
@@ -175,6 +205,7 @@ class CurrentEkf {
     float alpha_{}, beta_{}, resistance_{motor_resistance};
     float sum_bias_{};
     bool trusted_{};
+    std::uint8_t large_frames_{};
     Dq voltage_error_{}; // Bounded model correction in volts, updated on all-valid feedback.
     float p_aa_{0.04F}, p_ab_{}, p_bb_{0.04F}, p_ar_{}, p_br_{}, p_rr_{0.04F};
 };

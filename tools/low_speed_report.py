@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare two complete 4015 low-speed series offline with a fixed encoder reference."""
+"""Compare complete low-speed series of the same motor with a fixed encoder reference."""
 import argparse
 from collections import defaultdict
 import hashlib
@@ -11,20 +11,24 @@ from statistics import median
 from low_speed import ORDERS, reference, summarize
 
 
-def measurement(record, table):
+def measurement(record, table, cogging="on"):
     """Recompute the motion metrics from the samples, ignoring any cached summary."""
     r = record
     mode = r["mode"]
     rpm = r["target"] * 60
     state = r["initial"]
+    profiles = {7: (.066, .1712), 11: (.23, .2996)}
+    if state["pole_pairs"] not in profiles:
+        raise ValueError("Unsupported motor")
+    kt, limit = profiles[state["pole_pairs"]]
     h, off, c = r["hardware"], r["off"], r["continuous"]
     if (not r["completed"] or r.get("error") or mode not in ("mit", "velocity") or
             abs(rpm) not in (6, 12, 30) or r["kd"] != (.2 if mode == "mit" else 0) or r["ff"] or
-            r["cogging"] != "on" or not r["encoder_enabled"] or not r["compact"] or
-            state["direction"] != 1 or state["pole_pairs"] != 11 or state["calibration"] != 4 or
-            not math.isclose(state["kt"], .23, abs_tol=.0001) or
-            not math.isclose(r["current_limit"], .2996, abs_tol=.0001)):
-        raise ValueError("Expected a completed, compensated 4015 trial with the original setpoints")
+            r["cogging"] != cogging or not r["encoder_enabled"] or not r["compact"] or
+            state["direction"] != 1 or state["calibration"] != 4 or
+            not math.isclose(state["kt"], kt, abs_tol=.0001) or
+            not math.isclose(r["current_limit"], limit, abs_tol=.0001)):
+        raise ValueError("Expected a completed trial with matching motor, compensation and setpoints")
     if (off["fault"] or off["driver_awake"] or off["pwm_channels"] or off["isr_max"] >= 8000 or
             off["encoder_missed"] or h["driver_awake"] or h["gpio_b_odr"] & 1024 or
             h["timer_ccer"] & 0x111 or h["adc_errors"] or h["encoder_errors"] or
@@ -57,7 +61,7 @@ def aggregate(rows):
                 longest_ms=max(x["monitor"]["longest_ms"] for x in rows))
 
 
-def read_series(folder, table, seen):
+def read_series(folder, table, seen, cogging="on"):
     groups = defaultdict(list)
     images = set()
     files = {}
@@ -65,7 +69,7 @@ def read_series(folder, table, seen):
         data = path.read_bytes()
         r = json.loads(data)
         try:
-            key, row = measurement(r, table)
+            key, row = measurement(r, table, cogging)
         except (KeyError, ValueError, TypeError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
         # Renaming a trace or editing metadata cannot turn it into another run.
@@ -74,13 +78,14 @@ def read_series(folder, table, seen):
             raise ValueError(f"Repeated capture: {path}")
         seen.add(fingerprint)
         files[path.name] = hashlib.sha256(data).hexdigest()
-        images.add((r["bin_sha256"], r["map"]["sha256"]))
+        images.add((r["bin_sha256"], r["map"]["sha256"], r["initial"]["pole_pairs"]))
         groups[key].append(row)
     if len(images) != 1 or len(groups) != 12 or min(map(len, groups.values())) < 3:
         raise ValueError(f"{folder}: need one image, both modes and directions, 6/12/30 rpm, >=3 runs each")
     rows = [x for group in groups.values() for x in group]
-    image, header = images.pop()
-    info = dict(bin_sha256=image, header_sha256=header, files=files, isr_max=max(x["isr_max"] for x in rows),
+    image, header, poles = images.pop()
+    info = dict(bin_sha256=image, header_sha256=header, files=files, pole_pairs=poles, cogging=cogging,
+                isr_max=max(x["isr_max"] for x in rows),
                 turns=sum(x["turns"] for x in rows), steady_s=sum(x["steady_s"] for x in rows),
                 sampled_s=sum(x["sampled_s"] for x in rows),
                 windows=sum(x["monitor"]["windows"] for x in rows))
@@ -105,10 +110,12 @@ def contrast(mode, rpm, before, after):
                 dominant_reduction_pct=line, checks=checks, passed=all(checks.values()))
 
 
-def compare(before, after, table):
+def compare(before, after, table, baseline_off=False):
     seen = set()
-    base, a = read_series(before, table, seen)
+    base, a = read_series(before, table, seen, "off" if baseline_off else "on")
     candidate, b = read_series(after, table, seen)
+    if base["pole_pairs"] != candidate["pole_pairs"]:
+        raise ValueError("Cannot compare different motors")
     pairs = [contrast(*k, a[k], b[k]) for k in sorted(a)]
     return dict(encoder_table_q6=table.tolist(), before=base, after=candidate, groups=pairs,
                 passed=all(x["passed"] for x in pairs))
@@ -120,8 +127,9 @@ def main():
     p.add_argument("after", type=Path)
     p.add_argument("--reference", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--baseline-off", action="store_true", help="Require disabled cogging in the first series")
     args = p.parse_args()
-    report = compare(args.before, args.after, reference(args.reference))
+    report = compare(args.before, args.after, reference(args.reference), args.baseline_off)
     content = json.dumps(report, indent=2, allow_nan=False)
     with args.output.open("x", encoding="utf8") as stream:
         stream.write(content + "\n")

@@ -5,6 +5,7 @@
 #include "roller/control/encoder_table.hpp"
 #include "roller/control/harmonic.hpp"
 #include "roller/control/math.hpp"
+#include "roller/control/motor.hpp"
 #include "roller/control/velocity_observer.hpp"
 #include "roller/drive/state_machine.hpp"
 #include <cstdint>
@@ -65,9 +66,9 @@ enum class CalibrationReason : std::uint8_t {
 };
 struct MotorConfig {
     float electrical_offset{};
-    float torque_constant{0.23F}; // 4015 datasheet; line-current dq convention still needs measurement.
-    float current_limit{1.4F};
-    std::uint16_t pole_pairs{11};
+    float torque_constant{control::motor_torque_constant};
+    float current_limit{control::motor_rated_current};
+    std::uint16_t pole_pairs{control::motor_pole_pairs};
     std::int8_t direction{1};
     std::uint8_t calibrated{};
 };
@@ -187,7 +188,7 @@ class Controller {
   private:
     Output calibration_step(const Sample& sample) noexcept;
     Output fail_calibration(CalibrationReason reason) noexcept;
-    void outer_step(const Sample& sample) noexcept;
+    void outer_step(const Sample& sample, float max_i) noexcept;
     void reset_loops() noexcept;
     float cogging_feedforward(const Sample& sample, float rotor_cosine) noexcept;
     MotorConfig config_;
@@ -198,14 +199,13 @@ class Controller {
     StateMachine state_{};
     control::AngleTracker tracker_{};
     control::EncoderTable encoder_table_{};
-    control::EncoderSweep sweep_{};
     std::int32_t position_correction_{};
     bool correcting_{};
     control::Pi d_pi_{control::motor_inductance * control::tau * control::current_bandwidth,
-                      control::motor_resistance * control::tau * control::current_bandwidth},
+                      control::motor_resistance* control::tau* control::current_bandwidth},
         q_pi_{control::motor_inductance * control::tau * control::current_bandwidth,
-              control::motor_resistance * control::tau * control::current_bandwidth},
-        velocity_pi_{0.03F, 3.0F};
+              control::motor_resistance* control::tau* control::current_bandwidth},
+        velocity_pi_{0.008F, 0.65F};
     control::CurrentObserver observer_{};
     control::CurrentEkf current_ekf_{};
     control::VelocityObserver velocity_observer_{};
@@ -228,7 +228,11 @@ class Controller {
     std::int64_t calibration_start_{}, calibration_segment_start_{};
     float calibration_d_sum_{}, calibration_q_sum_{}, calibration_phase_sum_{};
     std::uint32_t calibration_current_samples_{}, calibration_missing_{}, calibration_overcurrent_{};
+    std::uint16_t high_bus_ticks_{}, overcurrent_ticks_{};
     bool setpoint_ack_{}, initialized_{};
     bool calibration_slow_{};
+    // Keep the calibration workspace after the 20 kHz state so the M4F
+    // can address the loop's floats directly with VLDR/VSTR offsets.
+    control::EncoderSweep sweep_{};
 };
 } // namespace roller::drive

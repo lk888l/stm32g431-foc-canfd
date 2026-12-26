@@ -49,6 +49,11 @@ struct CurrentSample {
     float angle, id, iq, target;
     std::uint16_t mask, encoder;
 };
+struct WindingSample {
+    float ia, ib, ic;
+    float alpha, beta, velocity, target;
+    std::uint16_t mask, encoder;
+};
 struct EncoderSample {
     std::uint16_t raw, corrected;
     std::int16_t target_ma;
@@ -83,6 +88,8 @@ union TraceBuffer {
     MotionSample motion[768];
     Peak peaks[8]; // Indexed by the ADC validity mask of the sampled PWM period.
     CurrentSample currents[96];
+    WindingSample winding[96];
+    std::array<std::uint16_t, 3> pwm[512];
     EncoderSample encoder[512];
     RankSample adc[96];
     TableSample table;
@@ -93,6 +100,7 @@ static_assert(sizeof(SweepSample) == 12 && sizeof(SpeedSample) == 12);
 static_assert(sizeof(TraceSample) == 28 && sizeof(MotionSample) == 4 && sizeof(Peak) == 56);
 static_assert(sizeof(CurrentSample) == 32 && sizeof(EncoderSample) == 6 && sizeof(TraceBuffer) == 3072);
 static_assert(sizeof(TableSample) == 132);
+static_assert(sizeof(WindingSample) == 32);
 } // namespace roller::bench
 extern "C" {
 extern float roller_cordic_max_error;
@@ -193,12 +201,18 @@ void trace(const drive::Controller& controller, const drive::Command& command, c
         }
         return;
     }
-    if (kind != 2 && kind != 3 && kind != 6 && kind != 7 && t.samples % 20U != 5U) {
+    if (kind != 2 && kind != 3 && kind != 6 && kind != 7 && kind != 11 && kind != 12 &&
+        t.samples % 20U != 5U) {
         return;
     }
     const auto index = roller_trace_count;
     if (index == 0) {
         if (kind == 7 && !roller_hardware.driver_awake) {
+            return;
+        }
+        // Arm before the CANopen step. Only observe the existing controller,
+        // never inject voltage or modify the current command from the trace.
+        if (kind == 11 && (!s.power_ready || std::abs(t.iq_target) < 0.1F)) {
             return;
         }
         roller_trace_first = t.samples;
@@ -244,6 +258,23 @@ void trace(const drive::Controller& controller, const drive::Command& command, c
                                              t.iq_target,
                                              static_cast<std::uint16_t>(s.adc_ok ? s.current_mask : 0),
                                              s.encoder_counts};
+    } else if (kind == 12) {
+        // Latched CCRs for this ADC period, including timer quantization.
+        // Keep the full 20 kHz time base to distinguish ripple from aliasing.
+        length = 512;
+        roller_trace_data.pwm[index] = duty;
+    } else if (kind == 11) {
+        length = 96;
+        const auto raw = (t.warnings & drive::encoder_prediction) ? 16384U : s.encoder_counts;
+        roller_trace_data.winding[index] = {s.current.a,
+                                            s.current.b,
+                                            s.current.c,
+                                            s.applied_voltage.alpha,
+                                            s.applied_voltage.beta,
+                                            t.velocity,
+                                            t.iq_target,
+                                            static_cast<std::uint16_t>(s.adc_ok ? s.current_mask : 0),
+                                            static_cast<std::uint16_t>(raw)};
     } else if (kind == 10) {
         // Freeze a whole window for slower SWD adapters. The 0.1 mA
         // representation is only used for low-current bench diagnostics.

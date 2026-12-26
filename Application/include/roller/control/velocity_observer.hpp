@@ -1,4 +1,5 @@
 #pragma once
+#include "roller/control/motor.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -51,22 +52,22 @@ class VelocityObserver {
             block_sum_ = 0;
             index_ = 0;
         }
-        // The fast gain damps short disturbances. The measured unloaded
-        // acceleration per A during a sustained step is closer to 1500.
-        // Use the excess of the 1 ms mean net current, leaving the local
-        // feedback response unchanged for noise and small perturbations.
+        // Bidirectional G2208 steps gave about 4200 rev/s²/A. The two
+        // predictor gains bracket that response. Roll off the gain on
+        // sustained net current so the 1 ms delay correction stays damped.
         const float average =
             (sum_ - static_cast<float>(filled_) * load_) * (1.0F / static_cast<float>(history_.size()));
-        const float bulk = average - std::clamp(average, -0.05F, 0.05F);
-        const float correction = (gain - 1500.0F) * bulk;
+        const float bulk = average - std::clamp(average, -0.044F, 0.044F);
+        const float correction = (gain - 2600.0F) * bulk;
         velocity_ += dt * (gain * (iq - load_) - correction);
         if (fresh) {
             // The window is causal. Half the slow correction contributes
             // to the advance during a step, while it builds up in history.
-            const float advance = 0.00094F * (gain * average - 0.5F * correction);
+            const float advance = 0.00135F * (gain * average - 0.5F * correction);
             const float innovation = measured + advance - velocity_;
-            velocity_ += 1900.0F * dt * innovation;
-            load_ = std::clamp(load_ - (740000.0F * dt / gain) * innovation, -4.9F, 4.9F);
+            velocity_ += 3200.0F * dt * innovation;
+            load_ = std::clamp(load_ - (700000.0F * dt / gain) * innovation, -motor_rated_current,
+                               motor_rated_current);
         } else {
             velocity_ = std::clamp(velocity_, -100.0F, 100.0F);
         }
@@ -81,14 +82,14 @@ class VelocityObserver {
     // Solve u = u0 + Kd*(v_ref - v - horizon*gain*(u - load)) implicitly.
     // At constant speed u == load, so the commanded DC impedance is unchanged.
     float damping(float u0, float target, float amps_per_rev_s) const noexcept {
-        const float prediction = amps_per_rev_s * (0.00023F * gain);
+        const float prediction = amps_per_rev_s * (0.00063F * gain);
         return (u0 + amps_per_rev_s * (target - velocity_) + prediction * load_) / (1.0F + prediction);
     }
 
   private:
     static constexpr float dt = 1.0F / 20000.0F;
 
-    static constexpr float gain = 2750.0F;
+    static constexpr float gain = 4600.0F;
     std::array<float, 20> history_{};
     std::uint8_t index_{}, filled_{}, missing_{};
     bool active_{};

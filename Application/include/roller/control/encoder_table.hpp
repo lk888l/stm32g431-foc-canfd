@@ -39,7 +39,7 @@ struct EncoderTable {
 };
 
 // A uniform field-angle grid gives both directions equal weight, even during
-// stick-slip. Project only the low mechanical harmonics. The large 22/24/48
+// stick-slip. Project only the low mechanical harmonics. The large 12/14/28
 // per-revolution torque terms do not belong in the encoder correction.
 class EncoderSweep {
   public:

@@ -25,31 +25,34 @@ drive::MotorConfig Node::load_settings() noexcept {
     OD_reset_defaults();
     telemetry_.config = {};
     encoder_table_ = {};
-    SavedSettingsV4 record{};
-    auto& settings = record.base;
-    const bool v4 = store_.read(std::as_writable_bytes(std::span{&record, 1}));
-    const bool recognized = v4 ? settings.version == 4
-                               : store_.read(std::as_writable_bytes(std::span{&settings, 1})) &&
-                                     (settings.version == 2 || settings.version == 3);
-    if (recognized && drive::Controller::valid_config(settings.motor) && settings.dictionary.x2001_01 >= 1 &&
-        settings.dictionary.x2001_01 <= 127 &&
+    SavedSettingsV5 record{};
+    auto& settings = record.parameters.base;
+    const auto read = [this](auto& payload) {
+        return store_.read(std::as_writable_bytes(std::span{&payload, 1}));
+    };
+    const bool v5 = read(record);
+    const bool v4 = !v5 && read(record.parameters);
+    const bool recognized = v5   ? settings.version == 5
+                            : v4 ? settings.version == 4
+                                 : read(settings) && (settings.version == 2 || settings.version == 3);
+    if (recognized && settings.dictionary.x2001_01 >= 1 && settings.dictionary.x2001_01 <= 127 &&
         roller_can_valid_nominal_bitrate(settings.dictionary.x2001_02) &&
         roller_can_valid_data_bitrate(settings.dictionary.x2001_03)) {
         OD_restore_parameters(&settings.dictionary);
-        // v1/v2 belong to the old motor/encoder/pinout: keep communication
-        // parameters, never reuse their electrical angle or current calibration.
-        if (settings.version == 3 || (v4 && record.encoder.valid(settings.motor.pole_pairs))) {
+        // Retain communication and profile settings across motor changes.
+        // An untagged offset or encoder table is unsafe even with seven pole pairs.
+        const auto& table = record.parameters.encoder;
+        if (v5 && record.motor_model == control::motor_model &&
+            drive::Controller::valid_config(settings.motor) && table.valid(settings.motor.pole_pairs) &&
+            table.enabled == settings.motor.calibrated) {
             telemetry_.config = settings.motor;
-            if (v4 && settings.motor.calibrated) {
-                encoder_table_ = record.encoder;
-            }
+            encoder_table_ = table;
         }
-    } else if (!v4) {
+    } else if (!v4 && !v5) {
         // The journal requires the exact payload size. Probe the frozen v1
         // record separately; migration does not erase or rewrite either page.
         SavedSettingsV1 legacy{};
-        if (store_.read(std::as_writable_bytes(std::span{&legacy, 1})) && legacy.version == 1 &&
-            drive::Controller::valid_config(legacy.motor) && legacy.dictionary.x2001_01 >= 1 &&
+        if (read(legacy) && legacy.version == 1 && legacy.dictionary.x2001_01 >= 1 &&
             legacy.dictionary.x2001_01 <= 127) {
             OD_restore_parameters_v1(&legacy.dictionary);
             telemetry_.config = drive::MotorConfig{};
@@ -363,8 +366,8 @@ bool Node::save(bool defaults) noexcept {
          telemetry_.calibration <= drive::Calibration::settle)) {
         return false;
     }
-    SavedSettingsV4 record{};
-    auto& settings = record.base;
+    SavedSettingsV5 record{};
+    auto& settings = record.parameters.base;
     if (defaults) {
         // Keep the running dictionary intact and avoid a second 1 KiB
         // dictionary on the CAN task stack while saving the journal.
@@ -375,7 +378,7 @@ bool Node::save(bool defaults) noexcept {
         settings.motor.torque_constant = OD_RAM.x2100_07;
         settings.dictionary = OD_RAM;
         if (settings.motor.calibrated) {
-            record.encoder = encoder_table_;
+            record.parameters.encoder = encoder_table_;
         }
     }
     if (!drive::Controller::valid_config(settings.motor) ||
@@ -383,7 +386,8 @@ bool Node::save(bool defaults) noexcept {
         !roller_can_valid_data_bitrate(settings.dictionary.x2001_03)) {
         return false;
     }
-    return record.encoder.valid(settings.motor.pole_pairs) &&
+    return record.parameters.encoder.enabled == settings.motor.calibrated &&
+           record.parameters.encoder.valid(settings.motor.pole_pairs) &&
            store_.write(std::as_bytes(std::span{&record, 1}));
 }
 ODR_t Node::write(OD_stream_t* stream, const void* buffer, OD_size_t count, OD_size_t* written) {
@@ -490,7 +494,8 @@ ODR_t Node::on_write(OD_stream_t* s, const void* b, OD_size_t n, OD_size_t* writ
         }
         if (sub == 6 || sub == 7) {
             const auto v = decode<float>(b);
-            if (!std::isfinite(v) || v <= (sub == 6 ? 0.0F : 0.001F) || v > (sub == 6 ? 4.9F : 1.0F)) {
+            if (!std::isfinite(v) || v <= (sub == 6 ? 0.0F : 0.001F) ||
+                v > (sub == 6 ? control::motor_rated_current : 1.0F)) {
                 return ODR_INVALID_VALUE;
             }
             // Configuration changes become active on the next saved reboot.

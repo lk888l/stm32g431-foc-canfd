@@ -118,6 +118,8 @@ def main():
             "roller_speed_request",
             "roller_speed_ack",
             "roller_speed_summary",
+            "roller_trace_data",
+            "roller_trace_origin",
         }
         require(
             (
@@ -134,6 +136,9 @@ def main():
             "DMA1_Channel2_IRQHandler",
             "DMA1_Channel3_IRQHandler",
             "roller_hardware",
+            "roller_hardware_request",
+            "roller_hardware_ack",
+            "roller_hardware_snapshot",
             "FDCAN1_IT0_IRQHandler",
             "SVC_Handler",
             "PendSV_Handler",

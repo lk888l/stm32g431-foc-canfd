@@ -40,7 +40,7 @@ static void multi_turn_precision_tests() {
         // Exercise the normal controller entry point at a large origin. The
         // host supplies 64 actual encoder counts per tick, then stops one count
         // beyond +/-10000 turns. Its REAL32 telemetry rounds to the target.
-        drive::Controller motor({0, 0.25F, 0.3F, 11, 1, 1});
+        drive::Controller motor({0, 0.25F, 0.3F, 7, 1, 1});
         drive::Sample sample{{}, 19, 0, 25, true, true, true, true};
         (void)motor.step(sample);
         for (int i = 1; i <= 10000 * (encoder_cpr / 64); ++i) {
@@ -299,7 +299,7 @@ static void calibration_fault_tests() {
         }
         const auto output = controller.step(sample);
         const auto v = control::clarke({output.duty.a * 24, output.duty.b * 24, output.duty.c * 24});
-        CHECK(std::hypot(v.alpha, v.beta) < 0.136F);
+        CHECK(std::hypot(v.alpha, v.beta) <= control::motor_resistance * 0.075F + 0.00001F);
     }
     command.calibration_permitted = false;
     controller.command(command);
@@ -318,7 +318,7 @@ static void mit_damping_tests() {
     command.operational = true;
     command.cogging_enabled = false;
     command.current_ekf_enabled = false;
-    command.mit_kd = 0.08F;
+    command.mit_kd = 0.02F; // One count per tick stays below the 0.8 A target limit.
     for (auto word : {6, 7, 15}) {
         command.controlword = static_cast<std::uint16_t>(word);
         controller.command(command);
@@ -383,7 +383,9 @@ static void wake_tests() {
     sample.power_ready = true;
     const auto out = controller.step(sample);
     const auto v = control::clarke({19 * out.duty.a, 19 * out.duty.b, 19 * out.duty.c});
-    CHECK(v.beta > 0 && v.beta < 1); // No accumulated multi-volt wake-up kick.
+    const float first = 0.2F * motor.current_limit * control::tau * control::current_bandwidth *
+                        (control::motor_inductance + Controller::dt * control::motor_resistance);
+    CHECK(std::abs(v.beta - first) < 1e-5F); // Exactly one active PI sample.
 }
 
 static void phase_mapping_tests() {
@@ -421,31 +423,39 @@ static void phase_mapping_tests() {
 
 static void cogging_tests() {
     using namespace control;
-    const auto lookup = [](float angle) { return cogging_current(angle, cogging::reference_offset, 11, 1); };
+    static_assert(cogging::pole_pairs == motor_pole_pairs);
+    const auto lookup = [](float angle) { return cogging_current(angle, cogging::reference_offset, 7, 1); };
     float sum = 0;
+    // Exercise clipping and sub-tick interpolation on a sloping segment.
+    // A fixed test angle can land on a quantized plateau after a new scan.
+    float test_angle = -1;
     for (unsigned i = 0; i < 1024; ++i) {
         const auto a = static_cast<float>(i) * tau / 1024;
         const auto value = lookup(a);
+        if (value > .020F && std::abs(value - lookup(a + tau / 1024)) > .001F) {
+            test_angle = a;
+        }
         CHECK(std::abs(value) < 0.101F);
         CHECK(std::abs(value - lookup(a + tau)) < 0.00002F);
         const auto midpoint = lookup(a + tau / 2048);
         CHECK(std::abs(midpoint - 0.5F * (value + lookup(a + tau / 1024))) < 0.00002F);
         sum += value;
     }
+    CHECK(test_angle >= 0);
     CHECK(std::abs(sum / 1024) < 0.00002F);
-    CHECK(cogging_current(0, cogging::reference_offset + 0.2F, 11, 1) == 0);
-    CHECK(cogging_current(0, cogging::reference_offset, 10, 1) == 0);
-    CHECK(cogging_current(0, cogging::reference_offset, 11, -1) == 0);
+    CHECK(cogging_current(0, cogging::reference_offset + 0.2F, 7, 1) == 0);
+    CHECK(cogging_current(0, cogging::reference_offset, 11, 1) == 0);
+    CHECK(cogging_current(0, cogging::reference_offset, 7, -1) == 0);
     using namespace drive;
     MotorConfig motor;
     motor.calibrated = 1;
     motor.electrical_offset = cogging::reference_offset;
     Controller controller{motor};
-    Sample sample{{}, 19, 0.3F, 25, true, true, true, true};
+    Sample sample{{}, 19, test_angle, 25, true, true, true, true};
     Command command;
     command.mode = Mode::torque;
     command.operational = true;
-    command.max_torque = 20; // Total current, including feedforward, stays below 28 mA.
+    command.max_torque = 20; // Total current, including feedforward, stays below 16 mA.
     command.torque = 1000;
     const auto update = [&](unsigned cw) {
         command.controlword = static_cast<std::uint16_t>(cw);
@@ -458,7 +468,7 @@ static void cogging_tests() {
     for (auto cw : {6U, 7U, 15U}) {
         update(cw);
     }
-    CHECK(std::abs(controller.telemetry().iq_target) <= 0.02801F);
+    CHECK(std::abs(controller.telemetry().iq_target - 0.016F) < 0.00001F);
     update(0x10FU);
     CHECK(controller.telemetry().iq_target == 0);
     command.torque = 0;
@@ -467,25 +477,26 @@ static void cogging_tests() {
     CHECK(controller.telemetry().iq_target == 0);
     command.cogging_enabled = true;
     update(15);
-    CHECK(std::abs(controller.telemetry().iq_target - std::clamp(lookup(sample.angle), -0.028F, 0.028F)) <
+    CHECK(std::abs(controller.telemetry().iq_target - std::clamp(lookup(sample.angle), -0.016F, 0.016F)) <
           0.00001F);
     command.max_torque = 1000;
     update(15);
     const float before = controller.telemetry().iq_target;
-    sample.angle += 0.0005F;
+    sample.angle = wrap(sample.angle + 0.0005F);
     (void)controller.step(sample); // Between motion-loop ticks, feedforward still follows angle.
     CHECK(std::abs(controller.telemetry().iq_target - before) > 0.00001F);
     command.max_torque = 20;
     update(15);
     for (unsigned n = 0; n < 200; ++n) {
-        sample.angle += 0.001F;
+        sample.angle = wrap(sample.angle + 0.001F);
         (void)controller.step(sample);
-        CHECK(std::abs(controller.telemetry().iq_target) <= 0.02801F);
+        CHECK(std::abs(controller.telemetry().iq_target) <= 0.01601F);
     }
     for (unsigned n = 0; n < 200; ++n) {
-        sample.angle += 0.003F;
+        sample.angle = wrap(sample.angle + 0.003F);
         (void)controller.step(sample);
     }
+    CHECK(controller.telemetry().fault == Fault::none);
     CHECK(controller.telemetry().velocity > 6);
     CHECK(controller.telemetry().iq_target == 0); // High-speed taper applies even in torque mode.
 }

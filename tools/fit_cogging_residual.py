@@ -7,7 +7,7 @@ import re
 
 import numpy as np
 from cogging_model import (DAMPING_GAIN, LEAD_S, PROFILE, map_info, predict,
-                           profile_lines, sixth_cosine)
+                           profile_lines, quantize, sixth_cosine)
 
 
 ORDERS = np.array([*range(1, 49), 50, 52, 55, 64, 66, 68, 72, 77, 88, 99, 110, 120, 132, 144, 165, 176, 198,
@@ -15,6 +15,7 @@ ORDERS = np.array([*range(1, 49), 50, 52, 55, 64, 66, 68, 72, 77, 88, 99, 110, 1
 # The long sweeps also resolve sidebands of the stronger 48th and 66th
 # orders. Keep the sparse fit for legacy captures with gaps in rotor angle.
 DENSE_ORDERS = np.union1d(ORDERS, np.arange(1, 161))
+G2208_ORDERS = np.array([*range(1, 49), 56, 60, 70, 72, 83, 84, 85, 96, 98, 112, 126, 140, 168, 210, 252])
 
 
 def basis(phase, orders=ORDERS):
@@ -98,31 +99,6 @@ def angle_fit(records, direction, orders=ORDERS):
     return np.linalg.solve(gram, rhs)
 
 
-def quantize(requested, scale, limit):
-    """Bound the peak and exclude any DC component, including rounding error."""
-    if not np.isfinite(requested).all() or not 0 < limit < 32768 or not 0 < scale <= 1.e-4:
-        raise ValueError("Invalid table or quantizer bounds")
-    units = requested / scale
-    left, right = min(units), max(units)
-    for _ in range(48):
-        shift = (left + right) / 2
-        precise = np.clip(units-shift, -limit, limit)
-        if precise.mean() > 0:
-            left = shift
-        else:
-            right = shift
-    codes = np.rint(precise).astype(int)
-    bias = int(codes.sum())
-    if bias:
-        sign = np.sign(bias)
-        free = np.flatnonzero(codes*sign > -limit)
-        order = np.argsort(((precise-codes)*sign)[free], kind="stable")
-        codes[free[order[:abs(bias)]]] -= sign
-    if codes.sum() or np.max(abs(codes)) > limit:
-        raise ValueError("Cannot quantize a bounded zero-mean correction")
-    return codes
-
-
 def periodic_update(forward, reverse, orders, poles, electrical_weight):
     """Exclude DC and optionally shrink the line affected by phase-current zero shifts."""
     if not 0 <= electrical_weight <= 1:
@@ -201,7 +177,9 @@ def main(argv=None):
     if len({x[4] for x in train + test}) != 1:
         raise ValueError("Do not mix different controller gain schedules")
     damping_gain = train[0][4]
-    orders = DENSE_ORDERS if args.dense else ORDERS
+    orders = G2208_ORDERS if meta["pole_pairs"] == 7 else ORDERS
+    if args.dense:
+        orders = np.union1d(orders, np.arange(1, 161))
     forward, reverse = (angle_fit(train, sign, orders) for sign in (1, -1))
     shared = periodic_update(forward, reverse, orders, meta["pole_pairs"], args.electrical_weight)
     grid = np.arange(1024) / 1024

@@ -90,7 +90,7 @@ def run(b, args, report):
     wait_stopped(b)
     state = b.snapshot()
     require_current_feedback(state)
-    finite_between(state["bus"], 4.5, 35, "Bus voltage")
+    finite_between(state["bus"], 4.5, 24, "Bus voltage")
     finite_between(state["temperature"], -40, 99, "MCU temperature")
     finite_between(limit, .02, state["current_limit"], "Motor current limit")
     b.sdo(0x6072, value=int(limit*1000/state["current_limit"]), size=2)
@@ -182,6 +182,7 @@ def main():
     parser.add_argument("--current-limit", type=float, default=.3)
     parser.add_argument("--windows", type=int, default=6)
     parser.add_argument("--elf", type=Path, default=ROOT / "build/Bench/canopen_foc.elf")
+    parser.add_argument("--local-dump", action="store_true", help="Use RAM bursts with a local OpenOCD")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     bound = {"current":15, "spectrum":15, "reversal":2, "position":.1, "mit-pulse":.005}[args.test]
@@ -198,6 +199,7 @@ def main():
              captures=[], snapshots=[], completed=False)
     try:
         with Bench(args.elf) as b:
+            b.local_dump = args.local_dump
             try:
                 run(b, args, r)
             finally:

@@ -144,7 +144,7 @@ static void encoder_tests() {
     invalid.correction_q6[10] = -2200;
     invalid.correction_q6[11] = -2200;
     CHECK(!invalid.valid(11)); // Invalid wrap segment only.
-    drive::Controller rejected({0, 0.23F, 1.4F, 11, 1, 1}, software_sincos, invalid);
+    drive::Controller rejected({0, motor_torque_constant, 0.8F, 7, 1, 1}, software_sincos, invalid);
     (void)rejected.step({{}, 24, 0, 25, true, true, true, true});
     CHECK(rejected.telemetry().fault == drive::Fault::configuration);
     CHECK(!rejected.encoder_table().enabled);
@@ -159,7 +159,7 @@ static void encoder_tests() {
     CHECK(!rejected.telemetry().config.calibrated);
 
     CHECK(calibrate(sweep, 500, 1, 160000, true));
-    drive::Controller controller({0, 0.23F, 1.4F, 11, 1, 1}, software_sincos, sweep.table());
+    drive::Controller controller({0, motor_torque_constant, 0.8F, 7, 1, 1}, software_sincos, sweep.table());
     drive::Command command{};
     drive::Sample sample{{}, 24, 0, 25, true, true, true, true};
     for (bool on : {false, true, false, true}) {
@@ -177,8 +177,8 @@ static float harmonic_rms(float speed, bool enabled) {
     // Independent winding plant in the stationary frame with the two-period
     // PWM transport delay, fundamental back EMF and mixed 5th/7th harmonics.
     constexpr float dt = drive::Controller::dt;
-    const float omega = speed * tau * 11;
-    const float decay = std::exp(-dt * 1.9F / 0.00043F);
+    const float omega = speed * tau * 7;
+    const float decay = std::exp(-dt * 10.1F / 0.0015F);
     HarmonicCompensator harmonic;
     Pi d{motor_inductance * tau * current_bandwidth, motor_resistance * tau * current_bandwidth};
     auto q = d;
@@ -190,7 +190,7 @@ static float harmonic_rms(float speed, bool enabled) {
         const auto current = park(winding, rotor.sine, rotor.cosine);
         const Dq error{-current.d, 0.05F - current.q};
         if (tick % 20 == 11) {
-            harmonic.schedule(speed * 11);
+            harmonic.schedule(speed * 7);
         }
         const Dq pi_voltage{d.step(error.d, dt, 13.3F), q.step(error.q, dt, 13.3F)};
         const auto u = harmonic.step(rotor, error, pi_voltage, 13.3F, tick % 31 != 0, tick % 4 == 2);
@@ -202,8 +202,8 @@ static float harmonic_rms(float speed, bool enabled) {
         const auto emf = inverse_park(
             {0.29F * std::cos(6 * angle + 0.4F), speed * tau * motor_back_emf + 0.24F * std::sin(6 * angle)},
             rotor.sine, rotor.cosine);
-        winding.alpha = decay * winding.alpha + ((1 - decay) / 1.9F) * (active.alpha - emf.alpha);
-        winding.beta = decay * winding.beta + ((1 - decay) / 1.9F) * (active.beta - emf.beta);
+        winding.alpha = decay * winding.alpha + ((1 - decay) / 10.1F) * (active.alpha - emf.alpha);
+        winding.beta = decay * winding.beta + ((1 - decay) / 10.1F) * (active.beta - emf.beta);
         active = queued;
         const auto advance = software_sincos(angle + 2 * omega * dt);
         queued = inverse_park(voltage, advance.sine, advance.cosine);
@@ -215,7 +215,7 @@ static float harmonic_rms(float speed, bool enabled) {
 }
 
 static void harmonic_tests() {
-    for (float v : {6.0F, 9.0F, 12.0F, 15.0F, 16.5F}) {
+    for (float v : {10.5F, 13.0F, 16.0F, 20.0F, 24.0F}) {
         for (float speed : {v, -v}) {
             const float before = harmonic_rms(speed, false), after = harmonic_rms(speed, true);
             std::printf("Sixth harmonic at %g rev/s: %g to %g A RMS\n", speed, before, after);
@@ -384,11 +384,138 @@ static void current_tests() {
     }
 }
 
+// A stationary shaft with correlated A/B noise and a separate C aperture.
+// Measure the PWM applied to an independent winding, not the EKF's own RMS.
+static void standstill_tests() {
+    using namespace drive;
+    constexpr float dt = Controller::dt;
+    // A two-frame ADC burst should not drive a voltage pulse. A persistent
+    // or a larger disturbance must still get a fast response.
+    const CurrentApertures full{{}, 0.2F};
+    const Abc step{.08F, -.04F, -.04F};
+    CurrentEkf filter;
+    CHECK(filter.update(step, 7, {}, {}, dt, {}, full, true).a < .002F);
+    CHECK(filter.update(step, 7, {}, {}, dt, {}, full, true).a < .002F);
+    CHECK(filter.update(step, 7, {}, {}, dt, {}, full, true).a > .03F);
+    filter = {};
+    CHECK(filter.update({.2F, -.1F, -.1F}, 7, {}, {}, dt, {}, full, true).a > .08F);
+    for (auto mask : {0U, 3U, 7U}) {
+        filter = {};
+        (void)filter.update(step, 7, {}, {}, dt, {}, full, true);
+        auto normal = filter;
+        // No full ADC triplet, including a partial aperture with mask 7.
+        const auto a = filter.update(step, mask, {}, {}, dt, {}, {}, true);
+        const auto b = normal.update(step, mask, {}, {}, dt);
+        CHECK(a.a == b.a && a.b == b.b && a.c == b.c);
+    }
+
+    constexpr float resistance = 10.1F;
+    const float decay = std::exp(-0.5F * dt * resistance / 0.0015F);
+    for (auto mode : {Mode::torque, Mode::velocity, Mode::mit, Mode::position, Mode::single_turn_position}) {
+        MotorConfig motor;
+        motor.calibrated = 1;
+        Controller controller(motor);
+        Command c;
+        c.mode = mode;
+        c.operational = true;
+        c.cogging_enabled = false;
+        c.mit_kd = 0.1F;
+        c.max_torque = 214;
+        Sample s{{}, 20, 0, 25, true, true, true, true};
+        s.applied_voltage_valid = true;
+        s.apertures.c_weight = 0.2F;
+        s.encoder_counts = 0;
+        AlphaBeta winding{}, queued{};
+        const auto integrate = [&] {
+            // Include a constant inverter error which still needs DC rejection.
+            const float gain = (1 - decay) / resistance;
+            winding.alpha = decay * winding.alpha + gain * (s.applied_voltage.alpha + 0.04F);
+            winding.beta = decay * winding.beta + gain * (s.applied_voltage.beta - 0.06F);
+        };
+        double ua = 0, ub = 0, power = 0, current = 0;
+        for (int tick = 0; tick < 8000; ++tick) {
+            if (tick % 20 == 0) {
+                c.controlword = tick == 0 ? 6 : tick == 20 ? 7 : 15;
+                ++c.sequence;
+                controller.command(c);
+            }
+            integrate();
+            const float ab = .018F * std::sin(.73F * tick);
+            const float b = winding.beta * (sqrt3 * .5F);
+            s.current = {winding.alpha + ab, -.5F * winding.alpha + b + .92F * ab,
+                         -.5F * winding.alpha - b + .017F * std::cos(1.73F * tick)};
+            const auto out = controller.step(s);
+            integrate();
+            s.applied_voltage = queued;
+            const auto volts = [](float duty) { return static_cast<int>(4000 * duty) * .005F; };
+            queued = clarke({volts(out.duty.a), volts(out.duty.b), volts(out.duty.c)});
+            if (tick >= 4000) {
+                CHECK(out.enable && controller.telemetry().fault == Fault::none);
+                ua += queued.alpha;
+                ub += queued.beta;
+                power += queued.alpha * queued.alpha + queued.beta * queued.beta;
+                current += winding.alpha * winding.alpha + winding.beta * winding.beta;
+            }
+        }
+        const double ripple = std::sqrt(power / 4000 - (ua * ua + ub * ub) / (4000. * 4000.));
+        std::printf("Hold mode %d, PWM ripple %.2f mV, winding RMS %.2f mA\n", static_cast<int>(mode),
+                    ripple * 1000, std::sqrt(current / 4000) * 1000);
+        CHECK(ripple < .012 && std::sqrt(current / 4000) < .0015);
+        // Compare a single, identical innovation after the same quiet run.
+        // Losing either part of the prediction must restore normal gain.
+        const auto response = [&](Sample sample, const Command& command) {
+            auto copy = controller;
+            copy.command(command);
+            sample.current = {.04F, -.02F, -.02F};
+            CHECK(copy.step(sample).enable);
+            return std::abs(copy.telemetry().id);
+        };
+        CHECK(response(s, c) < .002F);
+        auto invalid = s;
+        invalid.applied_voltage_valid = false;
+        CHECK(response(invalid, c) > .01F);
+        invalid = s;
+        invalid.encoder_ok = false;
+        CHECK(response(invalid, c) > .01F);
+        if (mode == Mode::torque) {
+            auto moving = c;
+            moving.torque = 30;
+            CHECK(response(s, moving) > .01F);
+        }
+        if (mode == Mode::position) {
+            // At a code edge a single new count spans the 1 ms speed
+            // window. It must not switch the gain for just that millisecond.
+            const auto move = [&](std::uint16_t code) {
+                auto copy = controller;
+                auto sample = s;
+                sample.current = {};
+                for (int n = 0; n < 48; ++n) {
+                    sample.encoder_counts = n < 40 ? 1 : code;
+                    sample.angle = sample.encoder_counts * (tau / encoder_cpr);
+                    CHECK(copy.step(sample).enable);
+                }
+                sample.current = {.04F, -.02F, -.02F};
+                CHECK(copy.step(sample).enable);
+                CHECK(copy.telemetry().velocity > .040F);
+                return std::abs(copy.telemetry().id);
+            };
+            CHECK(move(2) < .003F);
+            CHECK(move(4) > .01F);
+        }
+        // The raw overcurrent latch must still operate during a quiet hold.
+        s.current = {1.1F, -.55F, -.55F};
+        for (int tick = 1; tick <= 10; ++tick) {
+            CHECK(controller.step(s).enable == (tick < 10));
+        }
+        CHECK(controller.telemetry().fault == Fault::overcurrent);
+    }
+}
+
 // Independent rotor and winding dynamics. Integrate in the stationary
 // alpha-beta frame in half PWM steps, with a two-period voltage pipeline.
 // Quantize only the rotor sensor and feed back the actual latched voltage.
 static void damping_plant(float kd, float acceleration_per_amp, float delay,
-                          drive::Mode mode = drive::Mode::mit) {
+                          drive::Mode mode = drive::Mode::mit, int amplitude = 2) {
     using namespace drive;
     constexpr float dt = Controller::dt;
     MotorConfig motor{};
@@ -399,9 +526,10 @@ static void damping_plant(float kd, float acceleration_per_amp, float delay,
     command.mode = mode;
     command.acceleration = command.deceleration = 40;
     command.mit_kd = kd;
-    command.max_torque = 214;
+    const bool high_speed = amplitude > 2;
+    command.max_torque = high_speed ? 214 : 375;
     command.cogging_enabled = false;
-    Sample s{{}, 23.3F, 0, 25, true, true, true, true};
+    Sample s{{}, high_speed ? 20.3F : 23.3F, 0, 25, true, true, true, true};
     s.applied_voltage_valid = true;
     s.current_angle_delay = 31e-6F;
     s.voltage_angle_delay = 130e-6F;
@@ -413,26 +541,28 @@ static void damping_plant(float kd, float acceleration_per_amp, float delay,
     const auto advance = [&](AlphaBeta voltage) {
         const double theta = turns * 2 * std::numbers::pi * motor.pole_pairs;
         const float sn = static_cast<float>(std::sin(theta)), cs = static_cast<float>(std::cos(theta));
-        const float emf = 0.104F * tau * speed;
+        const float emf = 0.046F * tau * speed;
         constexpr float h = dt * 0.5F;
-        winding.alpha += h / 0.00043F * (voltage.alpha - 1.9F * winding.alpha + sn * emf);
-        winding.beta += h / 0.00043F * (voltage.beta - 1.9F * winding.beta - cs * emf);
+        winding.alpha += h / 0.0015F * (voltage.alpha - 8.35F * winding.alpha + sn * emf);
+        winding.beta += h / 0.0015F * (voltage.beta - 8.35F * winding.beta - cs * emf);
         const float q = winding.beta * cs - winding.alpha * sn;
-        const float load = 0.04F * std::tanh(speed * 4) + 0.005F * speed;
+        const float load = 0.014F * std::tanh(speed * 20) + 0.002F * speed;
         speed += h * acceleration_per_amp * (q - load);
         turns += h * speed;
     };
-    for (int target : {2, -2, 0}) {
+    // Allow a full reversal with the 40 rev/s² profile and inspect the last 100 ms.
+    const unsigned samples = high_speed ? 40000U : 5000U;
+    for (int target : {amplitude, -amplitude, 0}) {
         float peak = 0;
         float overshoot = 0;
-        unsigned rise = 5000;
+        unsigned rise = samples;
         double square = 0;
-        for (unsigned n = 0; n < 5000; ++n) {
+        for (unsigned n = 0; n < samples; ++n) {
             if (n % 20 == 0) {
-                command.controlword = (target == 2 && n < 40) ? (n == 0 ? 6 : 7) : 15;
+                command.controlword = (target == amplitude && n < 40) ? (n == 0 ? 6 : 7) : 15;
                 command.mit_velocity = static_cast<float>(target);
                 command.velocity = static_cast<float>(target);
-                command.mit_torque = 0.025F * target * motor.torque_constant;
+                command.mit_torque = 0.009F * target * motor.torque_constant;
                 ++command.sequence;
                 controller.command(command);
             }
@@ -452,8 +582,8 @@ static void damping_plant(float kd, float acceleration_per_amp, float delay,
             s.applied_voltage = active;
             const auto output = controller.step(s);
             CHECK(controller.telemetry().fault == Fault::none);
-            CHECK(std::abs(controller.telemetry().iq_target) <= 0.3F);
-            CHECK(std::isfinite(speed) && std::abs(speed) < 4);
+            CHECK(std::abs(controller.telemetry().iq_target) <= (high_speed ? 0.171201F : 0.3F));
+            CHECK(std::isfinite(speed) && std::abs(speed) < amplitude + 2);
             advance(active);
             active = queued;
             const auto u = output.duty;
@@ -461,12 +591,12 @@ static void damping_plant(float kd, float acceleration_per_amp, float delay,
                                    : AlphaBeta{};
             if (target != 0) {
                 const auto directed = speed * (target < 0 ? -1.0F : 1.0F);
-                overshoot = std::max(overshoot, directed - 2.0F);
-                if (directed >= 1.8F) {
+                overshoot = std::max(overshoot, directed - amplitude);
+                if (directed >= 0.9F * amplitude) {
                     rise = std::min(rise, n);
                 }
             }
-            if (n >= 3000) {
+            if (n >= samples - 2000) {
                 const float error = speed - target;
                 peak = std::max(peak, std::abs(error));
                 square += error * error;
@@ -479,8 +609,8 @@ static void damping_plant(float kd, float acceleration_per_amp, float delay,
         CHECK(rms < 0.04 && peak < 0.12F);
         if (mode == Mode::mit && target != 0) {
             // Includes the startup handshake for +2 and full reversal for -2.
-            CHECK(overshoot < (acceleration_per_amp < 1400 ? 0.32F : 0.15F));
-            CHECK(rise < (acceleration_per_amp < 1400 ? 400U : 300U));
+            CHECK(overshoot < 0.15F);
+            CHECK(rise < 300U);
         }
     }
 }
@@ -492,14 +622,18 @@ int main() {
     harmonic_tests();
     wake_tests();
     current_tests();
-    for (float kd : {0.2F, 0.5F, 0.8F, 1.5F}) {
-        for (float gain : {900.0F, 1400.0F, 1600.0F, 2750.0F, 3300.0F}) {
-            for (float delay : {0.0F, 0.0004F}) {
+    standstill_tests();
+    for (float kd : {0.02F, 0.05F, 0.2F, 0.5F, 1.5F}) {
+        for (float gain : {2600.F, 3500.F, 4200.F, 5200.F, 6100.F}) {
+            for (float delay : {0.0F, 0.00045F, 0.0008F}) {
                 damping_plant(kd, gain, delay);
             }
         }
     }
-    for (float gain : {1400.0F, 2750.0F, 3300.0F}) {
+    for (float gain : {2600.0F, 4200.0F, 6100.0F}) {
         damping_plant(0, gain, 0.0004F, drive::Mode::velocity);
     }
+    // Exercise the G2208 velocity gain transitions in both directions at the
+    // installed 214 per mille limit, with jitter and intermittent two-phase sensing.
+    damping_plant(0, 4200.F, 31.e-6F, drive::Mode::velocity, 30);
 }

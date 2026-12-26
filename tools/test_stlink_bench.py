@@ -52,6 +52,27 @@ class SimulatedBench(stlink_bench.Bench):
 
 
 class BenchCommandsTest(unittest.TestCase):
+    def test_local_swd_dump_only_for_complete_ram_blocks(self):
+        bench = SimulatedBench()
+        bench.local_dump = True
+        block = list(range(16))
+        def reply(command):
+            if command.startswith("dump_image"):
+                path = Path(command.split("{")[1].split("}")[0])
+                self.assertFalse(path.exists())
+                path.write_bytes(struct.pack("<16I", *block))
+                return ""
+            return " ".join(map(str, block))
+        with patch.object(bench, "command", side_effect=reply) as run:
+            self.assertEqual(bench.frozen_words(0x20001000, 16), block)
+            self.addCleanup(bench._dump_dir.cleanup)
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(run.call_args.args[0].startswith("dump_image"))
+            self.assertEqual(bench.read(0x40000000, 16), block)
+            self.assertTrue(run.call_args.args[0].startswith("read_memory"))
+            with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+                bench.read(0x20001000, 17)
+
     def test_startup_trace_is_signed_and_rotated_before_use(self):
         bench = SimulatedBench()
         bench.symbols = dict(roller_zero_frames=4, roller_trace_request=8, roller_trace_data=12)
@@ -273,6 +294,28 @@ class BenchCommandsTest(unittest.TestCase):
         self.assertEqual(sum(call == (bench.state + 8, 1) for call in calls[:bulk]), 4)
         self.assertEqual(calls.count((bench.state, 31)), 2)  # Confirm the frozen data agree.
 
+    def test_local_snapshot_checks_publication_and_both_copies(self):
+        bench = stlink_bench.Bench.__new__(stlink_bench.Bench)
+        bench.local_dump = True
+        bench.symbols = {"roller_stream_generation": 1}
+        bench.state, bench.request = 0x20000000, 0x20000100
+        blob = struct.pack("<48I3f", 0x524C4142, 6, 4, 100, *([0]*44), 1., -1., 0.)
+        first, second = bench._dump_path("a.bin"), bench._dump_path("b.bin")
+        self.addCleanup(bench._dump_dir.cleanup)
+        for answer, tail in (("2 4 6", blob), ("2 4 4", bytes(204)), ("2 6 6", blob),
+                             ("4 4 4", blob), ("2 3 3", blob), ("2 4 4", blob[:-1])):
+            first.write_bytes(blob)
+            second.write_bytes(tail)
+            with patch.object(bench, "command", return_value=answer):
+                self.assertIsNone(bench._local_snapshot())
+            self.assertFalse(first.exists() or second.exists())
+        first.write_bytes(blob)
+        second.write_bytes(blob)
+        with patch.object(bench, "command", return_value="2 4 4") as run:
+            state = bench.snapshot()
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual((state["samples"], state["voltage_a"], state["voltage_b"]), (100, 1., -1.))
+
     def test_trace_is_frozen_complete_and_consecutive(self):
         bench = stlink_bench.Bench.__new__(stlink_bench.Bench)
         bench._version = 5
@@ -309,6 +352,33 @@ class BenchCommandsTest(unittest.TestCase):
         with patch.object(bench, "read", side_effect=read), patch.object(bench, "write"):
             state = bench.snapshot()
         self.assertEqual((state["voltage_a"], state["voltage_b"], state["voltage_c"]), (2, -1, -1))
+
+    def test_pwm_trace_uses_every_period_and_valid_compares(self):
+        bench = SimulatedBench()
+        good = struct.pack("<3H", 0, 2000, 4000)
+        bad = struct.pack("<3H", 1, 4001, 2000)
+        with patch.object(bench, "arm_capture", return_value=3) as arm, \
+             patch.object(bench, "capture_ticks") as ticks, \
+             patch.object(bench, "frozen_capture", side_effect=[good*512, good*511 + bad]) as read:
+            self.assertEqual(bench.pwm_capture(), [(0, 2000, 4000)] * 512)
+            arm.assert_called_once_with(12)
+            read.assert_called_once_with(3, 512, 3072, None)
+            ticks.assert_called_once_with(3, 511, 1)
+            with self.assertRaisesRegex(RuntimeError, "TIM1"):
+                bench.pwm_capture()
+
+    def test_winding_step_includes_raw_current_and_applied_voltage(self):
+        bench = SimulatedBench()
+        good = struct.pack("<7f2H", -.5, .25, .25, 2., -1., 3., -.5, 7, 1234)
+        bad = struct.pack("<7f2H", -.5, .25, .25, 2., -1., 3., 0., 7, 1234)
+        with patch.object(bench, "capture_ticks", return_value=(0xffffffff, 94)), \
+             patch.object(bench, "frozen_capture", side_effect=[good*96, bad*96]):
+            row = bench.winding_capture(3)[1]
+            self.assertEqual(row["samples"], 0)
+            self.assertEqual(row["raw_abc"], [-.5, .25, .25])
+            self.assertEqual(row["applied_ab"], [2., -1.])
+            with self.assertRaisesRegex(RuntimeError, "winding"):
+                bench.winding_capture(4)
 
     def test_v6_sample_formats_and_frozen_lut(self):
         bench = stlink_bench.Bench.__new__(stlink_bench.Bench)

@@ -97,11 +97,15 @@ def validate(args):
         raise ValueError("Choose 1 to 20 current captures per trial")
 
 
+def supply_ok(state):
+    return 10 < state["bus"] <= 24 if state.get("pole_pairs") == 7 else 16 < state["bus"] < 28
+
+
 def check_state(state, record):
     limit = record.get("steady_limit", record["limit"])
     if (state["fault"] or state["status"] & 0x6F != 0x27 or state["isr_max"] >= 8000 or
             state["encoder_missed"] != record["start"]["encoder_missed"] or
-            not 16 < state["bus"] < 28 or not state["temperature"] < 70 or
+            not supply_ok(state) or not state["temperature"] < 70 or
             not abs(state["velocity"]) < abs(record["speed"]) + 1.5 or
             not math.hypot(state["id"], state["iq"]) < min(1.4, limit * 1.6 + 0.1)):
         raise RuntimeError(f"MIT trial left its operating bounds {state}")
@@ -111,7 +115,7 @@ def trial(bench, record, bursts):
     speed, kd, kp = record["speed"], record["kd"], record["kp"]
     state = bench.prepare_mode(MODES["mit"])
     record["start"] = state
-    if (not abs(state["velocity"]) < 0.1 or not 16 < state["bus"] < 28 or
+    if (not abs(state["velocity"]) < 0.1 or not supply_ok(state) or
             not state["temperature"] < 60 or state["isr_max"] >= 8000):
         raise RuntimeError("Drive must be stationary with valid supply, temperature and timing")
     if record["limit"] > 0.85 and not (
@@ -261,6 +265,7 @@ def main():
     transient.add_argument("--response", action="store_true",
                            help="Apply a low-current step and record 96 ms of feedback at 1 kHz")
     parser.add_argument("--elf", type=Path, default=ROOT / "build/Bench/canopen_foc.elf")
+    parser.add_argument("--local-dump", action="store_true", help="Use RAM bursts with a local OpenOCD")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     validate(args)
@@ -268,6 +273,7 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     try:
         with Bench(args.elf) as bench:
+            bench.local_dump = args.local_dump
             run(bench, args, report)
     except BaseException as error:
         report["error"] = str(error)

@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from cogging_model import profile_lines, validate_table
+from cogging_model import profile_lines, quantize, validate_table
 
 
 def fit(rows):
@@ -38,7 +38,9 @@ def fit(rows):
     current = np.array([r["id"] for r in selected]) * np.sin(delta) + np.array([r["iq"] for r in selected]) * np.cos(delta)
     if not np.isfinite([p, current]).all():
         raise ValueError("Nonfinite position or current in scan")
-    harmonics = np.array(list(range(1, 97)) + [110, 132, 176, 220, 264])
+    # Resolve the higher pole and slot harmonics of the 12-slot, 14-pole motor.
+    high = [98, 112, 126, 140, 154, 168, 196, 210, 252] if poles == 7 else [110, 132, 176, 220, 264]
+    harmonics = np.array(list(range(1, 97)) + high)
     phase = 2 * np.pi * p[:, None] * harmonics
     basis = np.column_stack((np.sin(phase), np.cos(phase)))
     model = np.column_stack((np.ones(len(p)), np.where(forward, 1, -1), basis))
@@ -119,10 +121,10 @@ def main(argv=None):
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--gain", type=float, default=0.8)
     args = parser.parse_args(argv)
-    if not 0 <= args.gain <= 1:
-        parser.error("gain must be 0..1")
+    if not 0 < args.gain <= 1:
+        parser.error("gain must be in (0, 1]")
     table, summary, hashes = repeated_fit([args.scan, *args.repeat])
-    values = np.rint(table * 10000).astype(int)
+    values = quantize(table, 1.e-4, 3000)
     lines = ["#pragma once", "#include <array>", "#include <cstdint>", "namespace roller::control::cogging {",
              *(f"// Motor/encoder-specific slow scan SHA256: {sha}" for sha in hashes),
              f"inline constexpr float reference_offset = {summary['electrical_offset']:.9f}F;",

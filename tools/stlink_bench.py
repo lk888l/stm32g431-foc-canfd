@@ -11,6 +11,7 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,7 +48,10 @@ def position_distance(position, target, single_turn=False, relative=False):
 
 
 class Bench:
-    def __init__(self, elf, port=6666, node=1):
+    local_dump = False
+    _dump_dir = None
+
+    def __init__(self, elf, port=6666, node=1, *, local_dump=False):
         output = subprocess.check_output(
             ["arm-none-eabi-nm", "--defined-only", str(elf)], text=True
         )
@@ -61,6 +65,7 @@ class Bench:
         self.state = self.symbols["roller_bench_state"]
         self.request = self.symbols["roller_bench_request"]
         self.port, self.node = port, node
+        self.local_dump = local_dump
         self._guard_armed = False
 
     def __enter__(self):
@@ -71,6 +76,9 @@ class Bench:
 
     def __exit__(self, *_):
         self.sock.close()
+        if self._dump_dir is not None:
+            self._dump_dir.cleanup()
+            self._dump_dir = None
 
     def command(self, command):
         self.sock.sendall(command.encode("ascii") + b"\x1a")
@@ -84,7 +92,27 @@ class Bench:
                 raise RuntimeError("Unexpected OpenOCD response size")
         return reply[:-1].decode("utf8", errors="replace")
 
+    def _dump_path(self, name):
+        if self._dump_dir is None:
+            self._dump_dir = tempfile.TemporaryDirectory(prefix="roller-")
+        path = Path(self._dump_dir.name) / name
+        if not str(path).isascii() or "{" in str(path) or "}" in str(path):
+            raise ValueError("Local SWD dump requires a plain ASCII temporary path")
+        return path
+
     def read(self, address, count):
+        # HLA read_memory may take over 300 ms for 256 individual SWD words.
+        # Use a fresh path on the OpenOCD host for a single RAM burst. The
+        # caller still verifies both reads, publication identity and timeout.
+        if self.local_dump and count >= 16 and 0x20000000 <= address <= 0x20008000 - 4*count:
+            path = self._dump_path("ram.bin")
+            try:
+                reply = self.command(f"dump_image {{{path.as_posix()}}} {address:#x} {4*count}")
+                if not path.is_file() or path.stat().st_size != 4*count:
+                    raise RuntimeError(f"Incomplete local OpenOCD dump at {address:#x}: {reply}")
+                return list(struct.unpack(f"<{count}I", path.read_bytes()))
+            finally:
+                path.unlink(missing_ok=True)
         result = self.command(f"read_memory 0x{address:x} 32 {count}")
         try:
             values = [int(word, 0) for word in result.split()]
@@ -109,25 +137,57 @@ class Bench:
         if result.strip():
             raise RuntimeError("SWD write failed: " + result)
 
+    def _local_snapshot(self):
+        """Batch the ABI 6 handshake and two RAM bursts in one local Tcl exchange."""
+        seq = self.state + 8
+        first, second = self._dump_path("a.bin"), self._dump_path("b.bin")
+        try:
+            reply = self.command(
+                f"set prev [lindex [read_memory {seq:#x} 32 1] 0]; "
+                f"set req [lindex [read_memory {self.request:#x} 32 1] 0]; "
+                f"write_memory {self.request:#x} 32 [list [expr {{($req+1)&0xffffffff}}]]; "
+                "set got $prev; set n 0; while {($got==$prev || ($got&1)) && $n<24} {"
+                f"incr n; set got [lindex [read_memory {seq:#x} 32 1] 0]}}; "
+                f"dump_image {{{first.as_posix()}}} {self.state:#x} 204; "
+                f"dump_image {{{second.as_posix()}}} {self.state:#x} 204; "
+                f"list $prev $got [lindex [read_memory {seq:#x} 32 1] 0]")
+            before, published, after = (int(v, 0) for v in reply.split())
+            if published == before or published & 1 or published != after:
+                return None
+            data = first.read_bytes()
+            if len(data) != 204 or data != second.read_bytes():
+                return None
+            words = struct.unpack("<51I", data)
+            if words[1] != 6:
+                raise RuntimeError("Local snapshot requires the matching ABI 6 Bench ELF")
+            return words if words[2] == published else None
+        finally:
+            first.unlink(missing_ok=True)
+            second.unlink(missing_ok=True)
+
     def snapshot(self):
-        old = self.read(self.state + 8, 1)[0]
-        request = (self.read(self.request, 1)[0] + 1) & 0xFFFFFFFF
-        self.write(self.request, [request])
+        local = self.local_dump and "roller_stream_generation" in self.symbols
+        if not local:
+            old = self.read(self.state + 8, 1)[0]
+            request = (self.read(self.request, 1)[0] + 1) & 0xFFFFFFFF
+            self.write(self.request, [request])
         deadline = time.monotonic() + 1
         while time.monotonic() < deadline:
-            # The MCU may not have serviced the request yet. Poll one word first;
-            # a stale 31-word SWD read can consume most of the 100 ms motion lease.
-            sequence = self.read(self.state + 8, 1)[0]
-            if sequence == old or sequence & 1:
-                continue
-            words = self.frozen_words(self.state, 31)
+            if local:
+                words = self._local_snapshot()
+                if words is None:
+                    continue
+            else:
+                # Poll one word first to avoid reading a stale block over SWD.
+                sequence = self.read(self.state + 8, 1)[0]
+                if sequence == old or sequence & 1:
+                    continue
+                words = self.frozen_words(self.state, 31)
+                if words[2] != sequence or self.read(self.state + 8, 1)[0] != sequence:
+                    continue
             if words[0] != 0x524C4142 or words[1] not in (2, 3, 4, 5, 6):
                 raise RuntimeError("Bench ABI mismatch: flash the matching Bench ELF")
             self._version = words[1]
-            if words[2] != sequence:
-                continue
-            if self.read(self.state + 8, 1)[0] != sequence:
-                continue
             result = dict(
                 zip(
                     (
@@ -181,8 +241,8 @@ class Bench:
                 "<f", struct.pack("<I", words[30])
             )[0]
             if words[1] >= 3:
-                extra = self.frozen_words(self.state + 124, 17 if words[1] >= 4 else 16)
-                if self.read(self.state + 8, 1)[0] != sequence:
+                extra = words[31:48] if local else self.frozen_words(self.state + 124, 17 if words[1] >= 4 else 16)
+                if not local and self.read(self.state + 8, 1)[0] != sequence:
                     continue
                 result.update(zip(("warnings", "encoder_missed", "current_predicted", "calibration_reason",
                                    "calibration_ticks", "calibration_points"), extra[:6]))
@@ -193,8 +253,8 @@ class Bench:
                 if words[1] >= 4:
                     result["calibration_angle"] = struct.unpack("<f", struct.pack("<I", extra[16]))[0]
                 if words[1] >= 5:
-                    voltage = self.frozen_words(self.state + 192, 3)
-                    if self.read(self.state + 8, 1)[0] != sequence:
+                    voltage = words[48:] if local else self.frozen_words(self.state + 192, 3)
+                    if not local and self.read(self.state + 8, 1)[0] != sequence:
                         continue
                     result.update(zip(("voltage_a", "voltage_b", "voltage_c"),
                                       struct.unpack("<3f", struct.pack("<3I", *voltage))))
@@ -259,7 +319,7 @@ class Bench:
         return generation
 
     def stable_bytes(self, address, size, refresh=None):
-        """Read published trace RAM without blocking on temporary files during motion."""
+        """Read and verify a published block in bounded chunks while renewing the guard."""
         if address % 4 or size % 4 or not 0 < size <= 3072:
             raise ValueError("Unaligned or oversized trace block")
         # Bound each command and keep the guard serviced even on a slower
@@ -360,6 +420,31 @@ class Bench:
                 raise RuntimeError("Invalid current trace")
             rows.append(dict(samples=(first + i * stride) & 0xFFFFFFFF, raw_abc=[ia, ib, ic],
                              electrical_angle=angle, id=id_, iq=iq, iq_target=target,
+                             mask=mask, encoder=code))
+        return rows
+
+    def pwm_capture(self, refresh=None):
+        """Read 512 consecutive latched TIM1 compare triples at 20 kHz."""
+        generation = self.arm_capture(12)
+        data = self.frozen_capture(generation, 512, 512 * 6, refresh)
+        self.capture_ticks(generation, 511, 1)
+        rows = list(struct.iter_unpack("<3H", data))
+        if any(max(row) > 4000 for row in rows):
+            raise RuntimeError("Invalid TIM1 compare value")
+        return rows
+
+    def winding_capture(self, generation, refresh=None):
+        """Read 4.8 ms of raw currents and applied PWM after a 0.1 A target crossing (kind 11)."""
+        data = self.frozen_capture(generation, 96, 96 * 32, refresh)
+        first, _ = self.capture_ticks(generation, 95, 1)
+        rows = []
+        for i, values in enumerate(struct.iter_unpack("<7f2H", data)):
+            ia, ib, ic, alpha, beta, velocity, target, mask, code = values
+            if (mask > 7 or code >= 16384 or (not i and abs(target) < .1) or
+                    not all(math.isfinite(v) for v in values[:7])):
+                raise RuntimeError("Invalid winding trace")
+            rows.append(dict(samples=(first + i) & 0xffffffff, raw_abc=[ia, ib, ic],
+                             applied_ab=[alpha, beta], velocity=velocity, iq_target=target,
                              mask=mask, encoder=code))
         return rows
 
@@ -606,8 +691,10 @@ def run_motion(bench, args, records):
     state = bench.snapshot()
     require_current_feedback(state)
     limit = getattr(args, "current_limit", 0.3)
-    finite_between(limit, 0.02, 1.4, "Bench current limit")
-    bench.sdo(0x6072, value=min(1000, int(1000 * limit / state["current_limit"])), size=2)
+    finite_between(limit, 0.02, 0.8, "Bench current limit")
+    if state.get("pole_pairs") == 7 and not 10 < state["bus"] < 24:
+        raise RuntimeError("G2208 bench supply outside range")
+    bench.sdo(0x6072, value=min(1000, math.floor(1000 * limit / state["current_limit"] + 1e-4)), size=2)
     details = {"operation": args.operation, "mode": MODES[args.operation]}
     if args.operation == "velocity":
         initial = bench.enable_velocity()
@@ -645,6 +732,7 @@ def run_motion(bench, args, records):
         motion_values = (state["position"], state["velocity"], state["iq"], state["id"])
         excessive_travel = args.operation != "velocity" and abs(state["position"] - initial["position"]) > 6
         if (state["fault"] or not all(map(math.isfinite, motion_values)) or
+                (state.get("pole_pairs") == 7 and not 10 < state["bus"] <= 24) or
                 max(abs(state["iq"]), abs(state["id"])) > limit * 1.5 + 0.1 or
                 abs(state["velocity"]) > 7 or excessive_travel):
             raise RuntimeError(f"Motion trial aborted: {state}")
@@ -662,6 +750,7 @@ def main(argv=None):
     parser.add_argument(
         "--node", type=int, choices=range(1, 128), default=1, metavar="1..127"
     )
+    parser.add_argument("--local-dump", action="store_true", help="Use RAM bursts with a local OpenOCD")
     parser.add_argument("--output", type=Path, help="Write telemetry JSON")
     sub = parser.add_subparsers(dest="operation", required=True)
     for name in ("inspect", "stop", "fault-reset"):
@@ -702,7 +791,7 @@ def main(argv=None):
     try:
         if args.operation in MODES:
             finite_between(args.seconds, 0.1 if args.operation in ("torque", "mit") else 1, 30, "Duration")
-            finite_between(args.current_limit, 0.02, 1.4, "Bench current limit")
+            finite_between(args.current_limit, 0.02, 0.8, "Bench current limit")
         if args.operation == "velocity":
             finite_between(args.target, -5, 5, "Velocity")
         elif args.operation == "torque":
@@ -722,6 +811,7 @@ def main(argv=None):
         parser.error(str(error))
     records = []
     with Bench(args.elf, args.port, args.node) as bench:
+        bench.local_dump = args.local_dump
         # Resolve/check the ABI before writing any control command.
         initial = bench.snapshot()
         if args.operation == "inspect":

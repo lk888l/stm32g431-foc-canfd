@@ -18,7 +18,7 @@ from motor_acceptance import wait_stopped
 def validate(args):
     for value, low, high, name in ((args.target, -40, 40, "Velocity"),
                                   (args.seconds, 0.2, 120, "Duration"),
-                                  (args.current_limit, 0.02, 1.4, "Current limit"),
+                                  (args.current_limit, 0.02, 0.8, "Current limit"),
                                   (args.acceleration, 0.1, 20, "Acceleration"),
                                   (args.settle, 0, 110, "Settling time")):
         finite_between(value, low, high, name)
@@ -29,7 +29,7 @@ def validate(args):
 def check_state(state, rows, target, limit):
     speed_bound = max(3, abs(target) * 1.2 + 0.5)
     if (state["fault"] or state["status"] & 0x6F != 0x27 or
-            not math.isfinite(state["bus"]) or not 4.5 <= state["bus"] <= 35 or
+            not 4.5 <= state["bus"] <= 24 or
             not math.isfinite(state["temperature"]) or state["temperature"] >= 100):
         raise RuntimeError("Trace trial faulted, left enabled, or exceeded supply/temperature bounds")
     for r in [state, *rows]:
@@ -85,7 +85,7 @@ def run_trace(bench, args, report):
     wait_stopped(bench)
     state = bench.snapshot()
     require_current_feedback(state)
-    finite_between(state["bus"], 4.5, 35, "Measured bus voltage")
+    finite_between(state["bus"], 4.5, 24, "Measured bus voltage")
     finite_between(state["temperature"], -40, 99, "Measured MCU temperature")
     if not math.isfinite(state["current_limit"]) or state["current_limit"] < args.current_limit:
         raise ValueError("Requested current exceeds the configured motor limit")
@@ -130,6 +130,7 @@ def main(argv=None):
     parser.add_argument("--settle", type=float, default=5, help="Exclude this many seconds from steady metrics")
     parser.add_argument("--cogging", choices=("keep", "on", "off"), default="keep")
     parser.add_argument("--elf", type=Path, default=ROOT / "build/Bench/canopen_foc.elf")
+    parser.add_argument("--local-dump", action="store_true", help="Use RAM bursts with a local OpenOCD")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     validate(args)
@@ -138,6 +139,7 @@ def main(argv=None):
                   cogging=args.cogging, captures=[], snapshots=[], deceleration=[], completed=False)
     try:
         with Bench(args.elf) as bench:
+            bench.local_dump = args.local_dump
             try:
                 run_trace(bench, args, report)
             finally:

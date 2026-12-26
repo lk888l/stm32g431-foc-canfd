@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guarded, angle-resolved tests on the unloaded 4015. 'capture' moves the motor.
+"""Guarded, angle-resolved tests on the unloaded G2208. 'capture' moves the motor.
 
 Use an idle Bench build, an exact copy of the compiled cogging header and an
 independent, fixed encoder reference for comparisons. The original 1 kHz
@@ -24,8 +24,9 @@ from stlink_bench import Bench, MODES, ROOT, finite_between, require_current_fee
 MAP = ROOT / "Application/include/roller/control/cogging_map.hpp"
 # Resolve the neighboring lines together so that a strong sideband is not
 # attributed to the central order when SWD leaves gaps in angular coverage.
-ORDERS = (1, 2, 3, 4, 11, 20, 22, 24, 26, 33, 44, 46, 48, 49, 50, 51, 52, 55, 62, 64, 65, 66, 67, 68,
-          70, 72, 74, 84, 88, 94, 96, 98, 108, 110, 130, 132, 134, 264)
+ORDERS = (1, 2, 3, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15, 20, 21, 22, 24, 26, 28, 33, 35, 36, 41, 42, 43,
+          44, 46, 48, 49, 50, 51, 52, 55, 56, 60, 62, 64, 65, 66, 67, 68, 70, 72, 74, 83, 84, 85, 88,
+          94, 96, 98, 108, 110, 126, 130, 132, 134, 168, 252, 264)
 
 
 def check_image(elf, header):
@@ -157,7 +158,7 @@ def capture(bench, args, report):
     target = finite_between(args.target, -.5, .5, "Target")
     if abs(target) < .1 or args.mode not in ("velocity", "mit"):
         raise ValueError("Use 0.1 to 0.5 rev/s magnitude in velocity or MIT mode")
-    finite_between(args.kd, .2, .8, "Kd")
+    finite_between(args.kd, .02, .8, "Kd")
     finite_between(args.turns, 1, 12, "Turns")
     finite_between(args.ff, 0, .012, "Feedforward magnitude")
     if args.mode == "velocity" and args.ff:
@@ -167,14 +168,14 @@ def capture(bench, args, report):
     require_current_feedback(start)
     if (bench.version != 6 or "roller_bench_guard" not in bench.symbols or start["driver_awake"] or
             start["pwm_channels"] or start["fault"] or start["calibration"] != 4 or
-            start["pole_pairs"] != 11 or meta["pole_pairs"] != 11 or
+            start["pole_pairs"] != 7 or meta["pole_pairs"] != 7 or
             start["direction"] != 1 or meta["direction"] != 1 or
             not abs(math.remainder(start["offset"] - meta["reference_offset"], math.tau)) <= .1 or
-            not math.isclose(start["kt"], .23, abs_tol=.0001) or
-            not math.isclose(start["current_limit"], 1.4, abs_tol=.0001) or
-            not abs(start["velocity"]) < .06 or not 17.5 < start["bus"] < 27 or
+            not math.isclose(start["kt"], .066, abs_tol=.0001) or
+            not math.isclose(start["current_limit"], .8, abs_tol=.0001) or
+            not abs(start["velocity"]) < .06 or not 10 < start["bus"] < 24 or
             not start["temperature"] < 55 or start["isr_max"] >= 8000):
-        raise RuntimeError(f"Expected idle, calibrated 4015 with Bench ABI 6 and matching map: {start}")
+        raise RuntimeError(f"Expected idle, calibrated G2208 with Bench ABI 6 and matching map: {start}")
     bench.stop()
     sdo = bench.sdo
     fields = [(0x6060, 0, 1), (0x6072, 0, 2), (0x2004, 1, 1),
@@ -323,7 +324,7 @@ def record_trial(args, digest, fixed_table):
     record = dict(completed=False, bin_sha256=digest)
     with args.output.open("x", encoding="utf8") as stream:
         try:
-            with Bench(args.elf) as bench:
+            with Bench(args.elf, local_dump=args.local_dump) as bench:
                 capture(bench, args, record)
             with HardwareProbe(args.elf) as probe:
                 board = record["hardware"] = probe.snapshot()
@@ -367,7 +368,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     subs = p.add_subparsers(dest="action", required=True)
     for command in ("capture", "series"):
-        c = subs.add_parser(command, help="Drive an unloaded 4015 through a guarded Bench build")
+        c = subs.add_parser(command, help="Drive an unloaded G2208 through a guarded Bench build")
+        c.add_argument("--local-dump", action="store_true", help="Use RAM bursts with a local OpenOCD")
         if command == "capture":
             c.add_argument("mode", choices=["velocity", "mit"])
             c.add_argument("target", type=float, help="Signed rev/s")

@@ -158,6 +158,13 @@ class LowSpeedTests(unittest.TestCase):
         self.assertEqual(key, ("velocity", 30))
         self.assertAlmostEqual(measured["values"]["mean_rpm"], 30., places=3)
         self.assertGreater(measured["turns"], 5.)
+        with patch.dict(record["initial"], pole_pairs=7, kt=.066):
+            with self.assertRaises(ValueError):
+                measurement(record, [0]*64)
+            with patch.dict(record, current_limit=.1712, cogging="off"):
+                with self.assertRaises(ValueError):
+                    measurement(record, [0]*64)
+                self.assertEqual(measurement(record, [0]*64, "off")[0], key)
         for section, field, value in (("hardware", "timer_ccer", 4097), ("hardware", "adc_errors", 1),
                                       ("off", "isr_max", 8000), ("continuous", "windows", 5000)):
             with self.subTest(field=field), patch.dict(record[section], {field: value}):
@@ -167,7 +174,8 @@ class LowSpeedTests(unittest.TestCase):
     def test_report_does_not_count_renamed_capture_twice(self):
         with tempfile.TemporaryDirectory() as tmp:
             for i in (1, 2):
-                record = dict(bin_sha256="image", map=dict(sha256="table"), captures=[[{"encoder": 4}]],
+                record = dict(bin_sha256="image", map=dict(sha256="table"), initial=dict(pole_pairs=7),
+                              captures=[[{"encoder": 4}]],
                               summary=dict(mean_rpm=i))
                 (Path(tmp)/f"trial-{i}.json").write_text(json.dumps(record))
             with patch("low_speed_report.measurement", return_value=(("mit", 30), {})):
@@ -249,7 +257,9 @@ class LowSpeedTests(unittest.TestCase):
         b.fields.update({(i, 0): struct.pack("<f", 1.) for i in (0x60ff, 0x6083, 0x6084)})
         before = b.fields.copy()
         snapshot = b.snapshot
-        b.snapshot = lambda: dict(snapshot(), offset=3.12, direction=1)
+        meta, _ = ls.map_info(ls.MAP)
+        b.snapshot = lambda: dict(snapshot(), offset=meta["reference_offset"], direction=1,
+                                  pole_pairs=7, current_limit=.8, kt=.066)
         b.encoder_table = lambda: [0]*64
         b.capture = b.motion_capture
         args = SimpleNamespace(mode="mit", target=.5, turns=5, kd=.2, ff=0., map=ls.MAP,
@@ -273,6 +283,28 @@ class LowSpeedTests(unittest.TestCase):
         self.assertGreater(max(abs(project(rows, binned=True)[0])), .7)
         with self.assertRaises(ValueError):
             grid_rows(grid[:-1], rows[-1])
+
+    def test_g2208_reverse_mount_keeps_raw_correction_and_signed_position(self):
+        phase = np.arange(16000)+.5
+        field = np.minimum(phase, 16000-phase)/8000
+        ends = []
+        for sign in (1, -1):
+            raw = .91 + field*sign
+            codes = np.rint(raw * ls.CPR + 12*np.cos(2*np.pi*raw))
+            grid = [(.2, 0., int(v % ls.CPR), i) for i, v in enumerate(codes)]
+            end = dict(direction=sign, pole_pairs=7, calibration=4, fault=0, offset=.1,
+                       driver_awake=0, pwm_channels=0, isr_max=7400, calibration_concentration=.99)
+            rows = grid_rows(grid, end)
+            self.assertAlmostEqual(rows[1000]["calibration_angle"], (field[1000]*7 % 1)*2*np.pi)
+            self.assertAlmostEqual(rows[0]["position"], (sign*codes[0] % ls.CPR)/ls.CPR)
+            values, _ = project(rows)
+            self.assertAlmostEqual(values[0], -12, delta=.06)
+            self.assertAlmostEqual(values[32], 12, delta=.06)
+            end["encoder_table_q6"] = np.rint(values*64).tolist()
+            validate_scan(rows)
+            ends.append(end)
+        with self.assertRaisesRegex(ValueError, "mix"):
+            compare(*ends)
 
     def test_validation_must_include_current_table_and_two_consistent_references(self):
         a = dict(encoder_table_q6=[0]*64, offset=2*np.pi-.001)

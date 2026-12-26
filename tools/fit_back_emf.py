@@ -20,7 +20,10 @@ def plateau(path, resistance, inductance, voltage_delay):
     origin = report["captures"][0][0]["samples"]
     rows = []
     for s in report["snapshots"]:
-        if ((s["samples"]-origin) & 0xFFFFFFFF)/20000 < report["settle"]:
+        ticks = (s["samples"]-origin) & 0xFFFFFFFF
+        # A snapshot before the first trace is a ramp sample. A wrapped
+        # counter is valid, but these trials never last half its range.
+        if ticks >= 0x80000000 or ticks/20000 < report["settle"]:
             continue
         if s["fault"] or s["status"] & 0x6F != 0x27:
             raise ValueError(f"{path}: fault or disabled sample")
@@ -61,8 +64,8 @@ def fit(groups):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("traces", type=Path, nargs="+")
-    parser.add_argument("--resistance", type=float, default=1.8)
-    parser.add_argument("--inductance", type=float, default=0.0013/3)
+    parser.add_argument("--resistance", type=float, default=8.6)
+    parser.add_argument("--inductance", type=float, default=0.0015)
     parser.add_argument("--voltage-delay", type=float, default=0.00013)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()

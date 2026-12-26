@@ -75,16 +75,18 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=6666)
     parser.add_argument("--node", type=int, choices=range(1, 128), default=1)
     parser.add_argument("--current-limit", type=float, default=0.3)
+    parser.add_argument("--local-dump", action="store_true", help="Use RAM bursts with a local OpenOCD")
     parser.add_argument("--output", type=Path, default=ROOT / ".work/motor-acceptance.json")
     args = parser.parse_args(argv)
     try:
-        finite_between(args.current_limit, 0.02, 1.4, "Bench current limit")
+        finite_between(args.current_limit, 0.02, 0.8, "Bench current limit")
     except ValueError as error:
         parser.error(str(error))
     report = dict(completed=False, motion_attempted=False, telemetry_collected=False,
                   current_limit=args.current_limit, trials=[])
     try:
         with Bench(args.elf, args.port, args.node) as bench:
+            bench.local_dump = args.local_dump
             try:
                 report["initial"] = bench.snapshot()
                 require_current_feedback(report["initial"])
